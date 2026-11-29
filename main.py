@@ -1,6 +1,7 @@
 import os
 import time
 import sqlite3
+from datetime import datetime, timedelta, timezone
 import requests
 import numpy as np
 import pandas as pd
@@ -8,22 +9,42 @@ from scipy.stats import poisson
 import json
 
 # ==========================================
-# 1. CONFIGURATION (FOOTBALL-DATA.ORG)
+# 1. CONFIGURATION
 # ==========================================
 API_TOKEN = os.environ.get("FOOTBALL_API_KEY", "YOUR_TOKEN_HERE")
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "YOUR_TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID")
+
 API_HOST = "api.football-data.org"
 DB_NAME = "football_data.db"
-
-# Premier League ID in football-data.org is "PL"
 COMPETITION_ID = "PL"
-SEASON = 2023
+SEASON = 2023  # Season used for historical training data
 
-HEADERS = {
-    'X-Auth-Token': API_TOKEN
-}
+HEADERS = {'X-Auth-Token': API_TOKEN}
 
 # ==========================================
-# 2. DATABASE SETUP
+# 2. TELEGRAM NOTIFIER
+# ==========================================
+def send_telegram_message(text):
+    if TELEGRAM_TOKEN == "YOUR_TELEGRAM_TOKEN" or TELEGRAM_CHAT_ID == "YOUR_CHAT_ID":
+        print("Telegram credentials missing. Skipping notification.")
+        return
+        
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text,
+        "parse_mode": "Markdown"
+    }
+    try:
+        response = requests.post(url, json=payload, timeout=10)
+        response.raise_for_status()
+        print("Telegram notification sent successfully!")
+    except Exception as e:
+        print(f"Failed to send Telegram message: {e}")
+
+# ==========================================
+# 3. DATABASE SETUP
 # ==========================================
 def init_db():
     conn = sqlite3.connect(DB_NAME)
@@ -47,7 +68,6 @@ def save_matches_to_db(matches):
     cursor = conn.cursor()
     added = 0
     for m in matches:
-        # Check if the match is finished and has a score
         if m.get('status') == 'FINISHED' and m.get('score', {}).get('fullTime', {}).get('home') is not None:
             cursor.execute('''
                 INSERT OR IGNORE INTO matches (fixture_id, date, home_team, away_team, home_goals, away_goals)
@@ -64,31 +84,53 @@ def save_matches_to_db(matches):
     print(f"Saved {added} new matches to database.")
 
 # ==========================================
-# 3. DATA FETCHING
+# 4. DATA FETCHING
 # ==========================================
 def fetch_historical_data():
+    """Fetches past season data to train the model."""
     print(f"Fetching historical data for {COMPETITION_ID}, Season {SEASON}...")
     url = f"https://{API_HOST}/v4/competitions/{COMPETITION_ID}/matches"
-    params = {"season": SEASON}
+    params = {"season": SEASON, "status": "FINISHED"}
     
     try:
-        # Note: The email mentioned rate limits. Football-data.org free tier allows 10 requests/minute.
-        # We only make 1 request here, so we are safe.
         response = requests.get(url, headers=HEADERS, params=params, timeout=15)
         response.raise_for_status()
         data = response.json()
-        
-        matches = data.get("matches", [])
-        save_matches_to_db(matches)
-        
+        save_matches_to_db(data.get("matches", []))
     except Exception as e:
-        print(f"Failed to fetch data: {e}")
+        print(f"Failed to fetch historical data: {e}")
+
+def fetch_upcoming_fixtures(days_ahead=7):
+    """Fetches scheduled matches for the next N days."""
+    print(f"Fetching upcoming fixtures for the next {days_ahead} days...")
+    
+    # Calculate date range in UTC format (YYYY-MM-DD)
+    now = datetime.now(timezone.utc)
+    date_from = now.strftime('%Y-%m-%d')
+    date_to = (now + timedelta(days=days_ahead)).strftime('%Y-%m-%d')
+    
+    url = f"https://{API_HOST}/v4/competitions/{COMPETITION_ID}/matches"
+    params = {
+        "status": "SCHEDULED",
+        "dateFrom": date_from,
+        "dateTo": date_to
+    }
+    
+    try:
+        response = requests.get(url, headers=HEADERS, params=params, timeout=15)
+        response.raise_for_status()
+        data = response.json()
+        fixtures = data.get("matches", [])
+        print(f"Found {len(fixtures)} upcoming matches.")
+        return fixtures
+    except Exception as e:
+        print(f"Failed to fetch upcoming fixtures: {e}")
+        return []
 
 # ==========================================
-# 4. FEATURE ENGINEERING & MODELING
+# 5. FEATURE ENGINEERING & MODELING
 # ==========================================
 def calculate_team_strength(team_name, conn):
-    """Calculates average goals scored and conceded by a team."""
     cursor = conn.cursor()
     cursor.execute('''
         SELECT 
@@ -106,11 +148,9 @@ def calculate_team_strength(team_name, conn):
     return row[0] / row[2], row[1] / row[2]
 
 def predict_match(home_team, away_team, conn):
-    """Uses Poisson distribution to predict Over 1.5 goals."""
     home_scored, home_conceded = calculate_team_strength(home_team, conn)
     away_scored, away_conceded = calculate_team_strength(away_team, conn)
     
-    # Simple expected goals calculation (xG)
     home_xg = (home_scored + away_conceded) / 2 * 1.15 
     away_xg = (away_scored + home_conceded) / 2 * 0.95
     
@@ -122,52 +162,50 @@ def predict_match(home_team, away_team, conn):
                 prob = poisson.pmf(h, home_xg) * poisson.pmf(a, away_xg)
                 prob_under_1_5 += prob
                 
-    prob_over_1_5 = 1 - prob_under_1_5
-    return prob_over_1_5
+    return 1 - prob_under_1_5
 
 # ==========================================
-# 5. TICKET GENERATION
+# 6. TICKET GENERATION & TELEGRAM SENDING
 # ==========================================
 def generate_ticket():
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
+    # 1. Get real upcoming fixtures
+    fixtures = fetch_upcoming_fixtures(days_ahead=7)
     
-    # Get unique teams
-    cursor.execute("SELECT DISTINCT home_team FROM matches LIMIT 10")
-    teams = [row[0] for row in cursor.fetchall()]
-    
-    if len(teams) < 2:
-        print("Not enough data to generate a ticket.")
-        conn.close()
+    if not fixtures:
+        print("No upcoming fixtures found. Skipping ticket generation.")
         return
 
+    # 2. Connect to DB for model predictions
+    conn = sqlite3.connect(DB_NAME)
     candidates = []
     
-    # Create mock fixtures from the teams we downloaded
-    for i in range(0, len(teams)-1, 2):
-        home = teams[i]
-        away = teams[i+1]
+    for fix in fixtures:
+        home = fix['homeTeam']['name']
+        away = fix['awayTeam']['name']
         
+        # Predict Over 1.5 Goals probability
         prob = predict_match(home, away, conn)
         
-        if prob >= 0.75: # Lowered threshold slightly for demo purposes
+        # Filter for high-probability legs
+        if prob >= 0.75:
             candidates.append({
                 "match": f"{home} vs {away}",
                 "market": "Over 1.5 Goals",
-                "model_prob": round(prob, 4)
+                "model_prob": round(prob, 4),
+                "utc_date": fix['utcDate']  # Keep date for reference
             })
             
     conn.close()
     
-    # Sort by highest probability and pick top 3 legs
+    # 3. Sort by highest probability and build ticket
     candidates.sort(key=lambda x: x["model_prob"], reverse=True)
     ticket_legs = candidates[:3]
     
     if not ticket_legs:
-        print("No high-probability value bets found today.")
+        print("No high-probability value bets found in upcoming fixtures.")
         return
 
-    # Calculate Joint Probability
+    # 4. Calculate Joint Probability
     joint_prob = 1.0
     for leg in ticket_legs:
         joint_prob *= leg["model_prob"]
@@ -179,17 +217,30 @@ def generate_ticket():
         "joint_probability": round(joint_prob, 4)
     }
     
-    print("\n" + "="*40)
-    print("🏆 GENERATED TICKET")
-    print("="*40)
-    print(json.dumps(ticket, indent=2))
-    print("="*40)
-
+    # Save locally
     with open("generated_ticket.json", "w") as f:
         json.dump(ticket, f, indent=4)
 
+    # 5. Format and send Telegram message
+    telegram_msg = f"🏆 *{ticket['ticket_name']}* 🏆\n"
+    telegram_msg += f"🎟️ ID: `{ticket['ticket_id']}`\n"
+    telegram_msg += f"📊 Joint Probability: *{ticket['joint_probability']*100:.1f}%*\n"
+    telegram_msg += "➖➖➖➖➖➖➖➖➖➖\n\n"
+
+    for i, leg in enumerate(ticket['legs'], 1):
+        # Format date nicely
+        match_date = datetime.fromisoformat(leg['utc_date'].replace('Z', '+00:00')).strftime('%a, %d %b %H:%M UTC')
+        telegram_msg += f"{i}️⃣ *{leg['match']}*\n"
+        telegram_msg += f"📅 _{match_date}_\n"
+        telegram_msg += f"➡️ {leg['market']} — `{leg['model_prob']*100:.1f}%`\n\n"
+
+    telegram_msg += "✅ _Generated by your AI Bot_"
+
+    send_telegram_message(telegram_msg)
+    print("Ticket generated from upcoming fixtures and sent to Telegram.")
+
 # ==========================================
-# 6. MAIN LOOP
+# 7. MAIN LOOP
 # ==========================================
 if __name__ == "__main__":
     init_db()
@@ -200,11 +251,11 @@ if __name__ == "__main__":
     count = cursor.fetchone()[0]
     conn.close()
     
+    # Backfill historical data if DB is empty
     if count == 0:
-        print("Database empty. Fetching initial data...")
+        print("Database empty. Fetching initial historical data...")
         fetch_historical_data()
     
-    print("Generating predictions...")
     generate_ticket()
     
     print("Bot cycle complete. Sleeping for 24 hours...")
