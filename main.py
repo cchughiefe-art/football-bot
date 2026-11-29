@@ -31,18 +31,22 @@ def normalize_name(name):
     return name
 
 def send_telegram_message(text):
-    if TELEGRAM_TOKEN == "YOUR_TELEGRAM_TOKEN" or TELEGRAM_CHAT_ID == "YOUR_CHAT_ID": return
+    if TELEGRAM_TOKEN == "YOUR_TELEGRAM_TOKEN" or TELEGRAM_CHAT_ID == "YOUR_CHAT_ID": 
+        print("ERROR: Telegram credentials missing in Environment Variables!")
+        return
     
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     
-    # Telegram has a 4096 character limit. We split long messages into chunks.
+    print(f"Sending message of length {len(text)} to Telegram...")
     for i in range(0, len(text), 4000):
         chunk = text[i:i+4000]
         payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "Markdown"}
         try:
-            requests.post(url, json=payload, timeout=10)
+            res = requests.post(url, json=payload, timeout=10)
+            if res.status_code != 200:
+                print(f"TELEGRAM API ERROR: {res.text}")
         except Exception as e:
-            print(f"Telegram error: {e}")
+            print(f"TELEGRAM EXCEPTION: {e}")
 
 # ==========================================
 # 3. DATABASE & MODELING
@@ -61,7 +65,6 @@ def predict_all_markets(home_team, away_team, conn):
     home_scored, home_conceded = get_team_strength(home_team, conn)
     away_scored, away_conceded = get_team_strength(away_team, conn)
     
-    # Calculate Expected Goals (xG)
     home_xg = (home_scored + away_conceded) / 2 * 1.15
     away_xg = (away_scored + home_conceded) / 2 * 0.95
     
@@ -92,35 +95,48 @@ def de_vig_2way(odds_a, odds_b):
 # 4. THE "TOMORROW SCANNER"
 # ==========================================
 def analyze_tomorrow():
-    print("Starting Full Analysis for Tomorrow...")
+    print("--- Starting Full Analysis for Tomorrow ---")
     
-    # 1. Get Tomorrow's Date
     tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).strftime('%Y-%m-%d')
+    print(f"Target Date: {tomorrow}")
     
-    # 2. Fetch Fixtures for Tomorrow
+    # Fetch Fixtures
     url = f"https://{API_HOST}/v4/competitions/{COMPETITION_ID}/matches"
     params = {"status": "SCHEDULED", "dateFrom": tomorrow, "dateTo": tomorrow}
     try:
+        print("Fetching fixtures...")
         res = requests.get(url, headers=HEADERS, params=params, timeout=15)
+        print(f"Fixture API HTTP Status: {res.status_code}")
+        res.raise_for_status()
         fixtures = res.json().get("matches", [])
+        print(f"Found {len(fixtures)} fixtures.")
     except Exception as e:
-        print(f"Error fetching fixtures: {e}")
+        print(f"ERROR Fetching Fixtures: {e}")
         return
 
     if not fixtures:
-        send_telegram_message(f"📅 *Analysis for Tomorrow ({tomorrow})*\n\nNo Premier League matches scheduled for tomorrow.")
+        print("No matches scheduled for tomorrow.")
+        send_telegram_message(f"📅 *Analysis for Tomorrow ({tomorrow})*\n\nNo matches scheduled.")
         return
 
-    # 3. Fetch Live Odds
+    # Fetch Odds
+    print("Fetching live odds...")
     odds_url = "https://api.the-odds-api.com/v4/sports/soccer_epl/odds"
     odds_params = {"api_key": ODDS_API_KEY, "regions": "uk", "markets": "h2h,totals", "oddsFormat": "decimal"}
     try:
         odds_res = requests.get(odds_url, params=odds_params, timeout=15)
-        odds_data = odds_res.json() if odds_res.status_code == 200 else []
-    except Exception:
+        print(f"Odds API HTTP Status: {odds_res.status_code}")
+        if odds_res.status_code == 200:
+            odds_data = odds_res.json()
+            print(f"Found odds for {len(odds_data)} events.")
+        else:
+            print(f"Odds API Error: {odds_res.text}")
+            odds_data = []
+    except Exception as e:
+        print(f"ERROR Fetching Odds: {e}")
         odds_data = []
 
-    # 4. Build the Master Message
+    # Build Report
     report = f"📅 *FULL ANALYSIS FOR TOMORROW ({tomorrow})*\n"
     report += f"Found {len(fixtures)} matches.\n➖➖➖➖➖➖➖➖➖➖\n\n"
 
@@ -131,19 +147,21 @@ def analyze_tomorrow():
         away = fix['awayTeam']['name']
         
         report += f"🏟️ *{home} vs {away}*\n"
-        
-        # Get Model Probabilities
         probs = predict_all_markets(home, away, conn)
         
-        # Find Odds for this match
         h_norm, a_norm = normalize_name(home), normalize_name(away)
-        match_event = next((e for e in odds_data if normalize_name(e['home_team']) == h_norm and normalize_name(e['away_team']) == a_norm), None)
+        
+        # Safely find matching odds
+        match_event = None
+        for e in odds_data:
+            if normalize_name(e.get('home_team', '')) == h_norm and normalize_name(e.get('away_team', '')) == a_norm:
+                match_event = e
+                break
         
         if not match_event:
             report += "⚠️ _No odds available from API._\n\n"
             continue
             
-        # Extract best available odds
         bookie_odds = {}
         for bookie in match_event.get('bookmakers', []):
             for mkt in bookie.get('markets', []):
@@ -156,19 +174,17 @@ def analyze_tomorrow():
                     if 'over' in outs and 'under' in outs:
                         bookie_odds['totals'] = (outs['over'], outs['under'])
 
-        # Analyze 1X2
         if 'h2h' in bookie_odds:
             oh, od, oa = bookie_odds['h2h']
             fair_h, fair_d, fair_a = de_vig_3way(oh, od, oa)
+            
+            report += f"🏠 1X2: `H {oh} | D {od} | A {oa}`\n"
+            report += f"🧠 Model: `H {probs['Home Win']*100:.1f}% | D {probs['Draw']*100:.1f}% | A {probs['Away Win']*100:.1f}%`\n"
             
             edge_h = probs["Home Win"] - fair_h
             edge_d = probs["Draw"] - fair_d
             edge_a = probs["Away Win"] - fair_a
             
-            report += f"🏠 1X2: `H {oh} | D {od} | A {oa}`\n"
-            report += f"🧠 Model: `H {probs['Home Win']*100:.1f}% | D {probs['Draw']*100:.1f}% | A {probs['Away Win']*100:.1f}%`\n"
-            
-            # Highlight best edge in 1X2
             best_edge = max(edge_h, edge_d, edge_a)
             if best_edge > 0.02:
                 best_m = "Home Win" if best_edge == edge_h else ("Draw" if best_edge == edge_d else "Away Win")
@@ -176,17 +192,16 @@ def analyze_tomorrow():
             else:
                 report += f"➖ _No value in 1X2._\n"
 
-        # Analyze Totals
         if 'totals' in bookie_odds:
             oo, ou = bookie_odds['totals']
             fair_over = de_vig_2way(oo, ou)
             fair_under = 1 - fair_over
             
-            edge_o = probs["Over 2.5"] - fair_over
-            edge_u = probs["Under 2.5"] - fair_under
-            
             report += f"⚽ O/U 2.5: `O {oo} | U {ou}`\n"
             report += f"🧠 Model: `O {probs['Over 2.5']*100:.1f}% | U {probs['Under 2.5']*100:.1f}%`\n"
+            
+            edge_o = probs["Over 2.5"] - fair_over
+            edge_u = probs["Under 2.5"] - fair_under
             
             best_total_edge = max(edge_o, edge_u)
             if best_total_edge > 0.02:
@@ -195,16 +210,20 @@ def analyze_tomorrow():
             else:
                 report += f"➖ _No value in Totals._\n"
                 
-        # GG / NG (Model Only, since API doesn't easily provide these odds in free tier)
         report += f"🥅 Model GG: `{probs['GG']*100:.1f}%` | NG: `{probs['NG']*100:.1f}%`\n\n"
         report += "➖➖➖➖➖➖➖➖➖➖\n"
 
     conn.close()
+    print("Report generation complete. Sending to Telegram...")
     send_telegram_message(report)
-    print("Full analysis sent to Telegram.")
+    print("Script finished.")
 
 # ==========================================
 # 5. MAIN
 # ==========================================
 if __name__ == "__main__":
     analyze_tomorrow()
+    
+    # Keep the bot online so you can read the console
+    print("Sleeping for 1 hour to keep the container alive...")
+    time.sleep(3600) 
