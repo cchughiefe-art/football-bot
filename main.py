@@ -21,7 +21,8 @@ COMPETITIONS = {
     "PD": "La Liga (Spain)",
     "SA": "Serie A (Italy)",
     "BL1": "Bundesliga (Germany)",
-    "FL1": "Ligue 1 (France)"
+    "FL1": "Ligue 1 (France)",
+    "DED": "Eredivisie (Netherlands)"
 }
 
 # ==========================================
@@ -40,6 +41,62 @@ def send_telegram_message(text):
     except Exception as e: 
         print(f"Telegram Error: {e}")
 
+def init_db():
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS matches (
+            fixture_id INTEGER PRIMARY KEY, date TEXT, home_team TEXT, 
+            away_team TEXT, home_goals INTEGER, away_goals INTEGER
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+# ==========================================
+# 3. HISTORICAL DATA DOWNLOADER
+# ==========================================
+def download_all_historical_data():
+    """Downloads past match data for all competitions to train the model."""
+    print("--- Downloading Historical Data for All Leagues ---")
+    total_added = 0
+    
+    for comp_id, comp_name in COMPETITIONS.items():
+        print(f"Fetching 2023 season for {comp_name}...")
+        url = f"https://{API_HOST}/v4/competitions/{comp_id}/matches"
+        params = {"season": 2023, "status": "FINISHED"}
+        
+        try:
+            res = requests.get(url, headers=HEADERS, params=params, timeout=15)
+            if res.status_code == 200:
+                matches = res.json().get("matches", [])
+                conn = sqlite3.connect(DB_NAME)
+                cursor = conn.cursor()
+                
+                for m in matches:
+                    if m.get('status') == 'FINISHED' and m.get('score', {}).get('fullTime', {}).get('home') is not None:
+                        cursor.execute('''
+                            INSERT OR IGNORE INTO matches (fixture_id, date, home_team, away_team, home_goals, away_goals)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                        ''', (m['id'], m['utcDate'], m['homeTeam']['name'], m['awayTeam']['name'], 
+                              m['score']['fullTime']['home'], m['score']['fullTime']['away']))
+                        if cursor.rowcount > 0:
+                            total_added += 1
+                conn.commit()
+                conn.close()
+                print(f"  -> Successfully saved {len(matches)} matches for {comp_name}.")
+            else:
+                print(f"  -> Failed to fetch {comp_name}. Status: {res.status_code}")
+        except Exception as e:
+            print(f"  -> Error fetching {comp_name}: {e}")
+            
+        time.sleep(2) # Respect API rate limits (10 requests/minute)
+
+    print(f"--- Download Complete. Total new matches added: {total_added} ---\n")
+
+# ==========================================
+# 4. FEATURE ENGINEERING & MATCH RESEARCH
+# ==========================================
 def get_team_strength(team_name):
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
@@ -50,21 +107,15 @@ def get_team_strength(team_name):
     ''', (team_name, team_name, team_name, team_name))
     row = cursor.fetchone()
     conn.close()
-    # Default baseline of 1.3 goals for teams not in our local database
     return (1.3, 1.3) if row[2] == 0 else (row[0] / row[2], row[1] / row[2])
 
-# ==========================================
-# 3. THE DEEP RESEARCH ENGINE (ALL 14 MARKETS)
-# ==========================================
 def research_match(home, away):
-    """Analyzes every possible market for a match and returns the best pick."""
     h_scored, h_conceded = get_team_strength(home)
     a_scored, a_conceded = get_team_strength(away)
     
     h_xg = (h_scored + a_conceded) / 2 * 1.15
     a_xg = (a_scored + h_conceded) / 2 * 0.95
     
-    # Calculate probabilities for all 14 major markets
     m = {
         "Home Win": 0, "Draw": 0, "Away Win": 0,
         "1X (Home or Draw)": 0, "X2 (Draw or Away)": 0, "12 (Home or Away)": 0,
@@ -77,7 +128,6 @@ def research_match(home, away):
     for h in range(6):
         for a in range(6):
             p = poisson_pmf(h, h_xg) * poisson_pmf(a, a_xg)
-            
             if h > a: m["Home Win"] += p
             if h == a: m["Draw"] += p
             if a > h: m["Away Win"] += p
@@ -99,7 +149,6 @@ def research_match(home, away):
             if h > 0 and a > 0: m["GG (Yes)"] += p
             else: m["NG (No)"] += p
 
-    # Find the "Sweet Spot": Highest probability where estimated odds are > 1.40
     best_market = None
     best_prob = 0
     best_odds = 0
@@ -107,15 +156,13 @@ def research_match(home, away):
     for market_name, prob in m.items():
         estimated_odds = round((1 / prob) * 0.95, 2) if prob > 0 else 99.0
         
-        # We want odds between 1.40 and 2.20 (Probability roughly 45% - 70%)
+        # Sweet Spot: Odds between 1.40 and 2.20
         if 1.40 <= estimated_odds <= 2.20:
             if prob > best_prob:
                 best_prob = prob
                 best_market = market_name
                 best_odds = estimated_odds
 
-    # If no market fits the sweet spot, fallback to the single most probable outcome
-    # (as long as it's not a completely useless 1.05 odds)
     if not best_market:
         best_market = max(m, key=m.get)
         best_prob = m[best_market]
@@ -123,8 +170,11 @@ def research_match(home, away):
 
     return best_market, best_prob, best_odds
 
+# ==========================================
+# 5. TICKET GENERATOR
+# ==========================================
 def generate_tipster_ticket():
-    print("Starting Deep Research across all matches...")
+    print("Starting Deep Research across all upcoming matches...")
     
     now = datetime.now(timezone.utc)
     date_from = now.strftime('%Y-%m-%d')
@@ -149,7 +199,6 @@ def generate_tipster_ticket():
             home = fix['homeTeam']['name']
             away = fix['awayTeam']['name']
             
-            # The bot researches this specific match
             market, prob, odds = research_match(home, away)
             
             all_researched_picks.append({
@@ -160,15 +209,14 @@ def generate_tipster_ticket():
                 "odds": odds,
                 "date": fix['utcDate']
             })
+        time.sleep(1) # Rate limit protection
 
     if not all_researched_picks:
-        print("No matches found.")
+        print("No matches found for the next 3 days.")
         return
 
-    # Sort all researched picks by highest probability (safest first)
+    # Sort by highest probability and pick top 5
     all_researched_picks.sort(key=lambda x: x["prob"], reverse=True)
-    
-    # Take the top 5 picks across Europe
     top_picks = all_researched_picks[:5]
 
     joint_prob = math.prod([bet['prob'] for bet in top_picks])
@@ -190,13 +238,27 @@ def generate_tipster_ticket():
     msg += "👉 _Bet responsibly. Join our VIP for premium single bets._"
 
     send_telegram_message(msg)
-    print("Deep Research Mega Parlay sent!")
+    print("Global Mega Parlay sent!")
 
 # ==========================================
-# 4. MAIN LOOP
+# 6. MAIN LOOP
 # ==========================================
 if __name__ == "__main__":
-    while True:
-        generate_tipster_ticket()
-        print("Sleeping for 12 hours...")
-        time.sleep(43200)
+    print("Booting up the Master Bot...")
+    init_db()
+    
+    # Check if we have enough data. If not, download it.
+    conn = sqlite3.connect(DB_NAME)
+    count = conn.execute("SELECT COUNT(*) FROM matches").fetchone()[0]
+    conn.close()
+    
+    if count < 1000:  # If we have fewer than 1000 matches, we need more data
+        download_all_historical_data()
+    else:
+        print(f"Database already has {count} matches. Skipping historical download.")
+
+    # Generate the first ticket
+    generate_tipster_ticket()
+    
+    print("Cycle complete. Sleeping for 12 hours...")
+    time.sleep(43200)
