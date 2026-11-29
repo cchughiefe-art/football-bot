@@ -52,19 +52,19 @@ def get_team_strength(team_name):
     ''', (team_name, team_name, team_name, team_name))
     row = cursor.fetchone()
     conn.close()
+    # Default baseline for foreign teams if not in our local database
     return (1.3, 1.3) if row[2] == 0 else (row[0] / row[2], row[1] / row[2])
 
 # ==========================================
-# 3. THE TIPSTER ENGINE (LEAGUE DIVERSIFIER)
+# 3. THE TIPSTER ENGINE (HIGH ODDS EDITION)
 # ==========================================
 def generate_tipster_ticket():
-    print("Scanning 6 European Leagues for a diverse Mega Parlay...")
+    print("Scanning for high-value parlay legs...")
     
     now = datetime.now(timezone.utc)
     date_from = now.strftime('%Y-%m-%d')
     date_to = (now + timedelta(days=3)).strftime('%Y-%m-%d')
 
-    # Dictionary to hold the BEST pick from each league
     best_by_league = {}
 
     for comp_id, comp_name in COMPETITIONS.items():
@@ -93,60 +93,55 @@ def generate_tipster_ticket():
             h_xg = (h_scored + a_conceded) / 2 * 1.15
             a_xg = (a_scored + h_conceded) / 2 * 0.95
             
-            # Calculate probabilities for multiple markets
+            # CRITICAL FIX: We removed "Over 1.5" entirely. 
+            # We only calculate markets that give higher odds (1.50+).
             markets = {
-                "1X": 0, "X2": 0, "Over 1.5": 0, "Over 2.5": 0, "GG": 0
+                "Home Win": 0, "Away Win": 0, 
+                "Over 2.5": 0, "GG": 0
             }
             
             for h in range(6):
                 for a in range(6):
                     p = poisson_pmf(h, h_xg) * poisson_pmf(a, a_xg)
-                    if h >= a: markets["1X"] += p
-                    if a >= h: markets["X2"] += p
-                    if (h + a) > 1.5: markets["Over 1.5"] += p
+                    if h > a: markets["Home Win"] += p
+                    if a > h: markets["Away Win"] += p
                     if (h + a) > 2.5: markets["Over 2.5"] += p
                     if h > 0 and a > 0: markets["GG"] += p
 
-            # Find the best market for this specific match (Threshold: 60%)
             best_market_name = None
+            best_odds = 0
             best_prob = 0
             
             for m_name, m_prob in markets.items():
-                # We want a good balance of safety and odds. 
-                # We'll look for probabilities between 60% and 85%
-                if 0.60 <= m_prob <= 0.85 and m_prob > best_prob:
-                    best_prob = m_prob
-                    best_market_name = m_name
+                # Only look for games with a 45% to 65% chance.
+                # This produces odds between ~1.45 and ~2.10
+                if 0.45 <= m_prob <= 0.65:
+                    estimated_odds = round((1 / m_prob) * 0.95, 2)
+                    
+                    if m_prob > best_prob:
+                        best_prob = m_prob
+                        best_market_name = m_name
+                        best_odds = estimated_odds
 
             if best_market_name:
-                # Format the market name for the message
-                if best_market_name == "1X":
-                    display_market = f"{home} or Draw (1X)"
-                elif best_market_name == "X2":
-                    display_market = f"{away} or Draw (X2)"
-                elif best_market_name == "GG":
-                    display_market = "Both Teams to Score (GG)"
-                else:
-                    display_market = f"{best_market_name} Goals"
-
-                # Calculate estimated odds (Fair odds = 1 / prob, add 5% margin)
-                estimated_odds = round((1 / best_prob) * 0.95, 2)
+                # Formatting for the message
+                display_market = f"{best_market_name} Goals" if "Over" in best_market_name else best_market_name
+                if best_market_name == "GG": display_market = "Both Teams to Score (GG)"
                 
                 league_candidates.append({
                     "league": comp_name,
                     "match": f"{home} vs {away}",
                     "market": display_market,
                     "prob": best_prob,
-                    "odds": estimated_odds,
+                    "odds": best_odds,
                     "date": fix['utcDate']
                 })
 
-        # Sort the league's candidates by probability and take the top 1
+        # Take the top 1 highest probability from this league
         if league_candidates:
             league_candidates.sort(key=lambda x: x["prob"], reverse=True)
             best_by_league[comp_name] = league_candidates[0]
 
-    # Convert dictionary to a list of the best picks
     top_picks = list(best_by_league.values())
 
     if len(top_picks) < 3:
@@ -174,7 +169,7 @@ def generate_tipster_ticket():
     msg += "👉 _Bet responsibly. Join our VIP for premium single bets._"
 
     send_telegram_message(msg)
-    print("Diverse Mega Parlay sent!")
+    print("High-odds Mega Parlay sent!")
 
 # ==========================================
 # 4. MAIN LOOP
