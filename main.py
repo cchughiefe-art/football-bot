@@ -8,19 +8,18 @@ from scipy.stats import poisson
 import json
 
 # ==========================================
-# 1. CONFIGURATION
+# 1. CONFIGURATION (FOOTBALL-DATA.ORG)
 # ==========================================
-API_KEY = os.environ.get("FOOTBALL_API_KEY", "YOUR_API_KEY_HERE")
-API_HOST = "v3.football.api-sports.io"
+API_TOKEN = os.environ.get("FOOTBALL_API_KEY", "YOUR_TOKEN_HERE")
+API_HOST = "api.football-data.org"
 DB_NAME = "football_data.db"
 
-# We will focus on Premier League (39) for the demo to save API limits
-LEAGUE_ID = 39
+# Premier League ID in football-data.org is "PL"
+COMPETITION_ID = "PL"
 SEASON = 2023
 
 HEADERS = {
-    'x-apisports-key': API_KEY,
-    'x-rapidapi-host': API_HOST
+    'X-Auth-Token': API_TOKEN
 }
 
 # ==========================================
@@ -48,14 +47,15 @@ def save_matches_to_db(matches):
     cursor = conn.cursor()
     added = 0
     for m in matches:
-        if m['goals']['home'] is not None and m['goals']['away'] is not None:
+        # Check if the match is finished and has a score
+        if m.get('status') == 'FINISHED' and m.get('score', {}).get('fullTime', {}).get('home') is not None:
             cursor.execute('''
                 INSERT OR IGNORE INTO matches (fixture_id, date, home_team, away_team, home_goals, away_goals)
                 VALUES (?, ?, ?, ?, ?, ?)
             ''', (
-                m['fixture']['id'], m['fixture']['date'], 
-                m['teams']['home']['name'], m['teams']['away']['name'], 
-                m['goals']['home'], m['goals']['away']
+                m['id'], m['utcDate'], 
+                m['homeTeam']['name'], m['awayTeam']['name'], 
+                m['score']['fullTime']['home'], m['score']['fullTime']['away']
             ))
             if cursor.rowcount > 0:
                 added += 1
@@ -67,18 +67,20 @@ def save_matches_to_db(matches):
 # 3. DATA FETCHING
 # ==========================================
 def fetch_historical_data():
-    print(f"Fetching historical data for League {LEAGUE_ID}, Season {SEASON}...")
-    url = f"https://{API_HOST}/fixtures"
-    params = {"league": LEAGUE_ID, "season": SEASON, "status": "FT"}
+    print(f"Fetching historical data for {COMPETITION_ID}, Season {SEASON}...")
+    url = f"https://{API_HOST}/v4/competitions/{COMPETITION_ID}/matches"
+    params = {"season": SEASON}
     
     try:
+        # Note: The email mentioned rate limits. Football-data.org free tier allows 10 requests/minute.
+        # We only make 1 request here, so we are safe.
         response = requests.get(url, headers=HEADERS, params=params, timeout=15)
         response.raise_for_status()
         data = response.json()
-        if data.get("errors"):
-            print(f"API Error: {data['errors']}")
-            return
-        save_matches_to_db(data.get("response", []))
+        
+        matches = data.get("matches", [])
+        save_matches_to_db(matches)
+        
     except Exception as e:
         print(f"Failed to fetch data: {e}")
 
@@ -99,7 +101,7 @@ def calculate_team_strength(team_name, conn):
     
     row = cursor.fetchone()
     if row[2] == 0: 
-        return 1.0, 1.0 # Default average if no data
+        return 1.0, 1.0 
     
     return row[0] / row[2], row[1] / row[2]
 
@@ -109,10 +111,9 @@ def predict_match(home_team, away_team, conn):
     away_scored, away_conceded = calculate_team_strength(away_team, conn)
     
     # Simple expected goals calculation (xG)
-    home_xg = (home_scored + away_conceded) / 2 * 1.15 # 1.15 is home advantage
+    home_xg = (home_scored + away_conceded) / 2 * 1.15 
     away_xg = (away_scored + home_conceded) / 2 * 0.95
     
-    # Poisson math for Over 1.5 goals
     max_goals = 5
     prob_under_1_5 = 0
     for h in range(max_goals + 1):
@@ -131,7 +132,7 @@ def generate_ticket():
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     
-    # Get unique teams from our database
+    # Get unique teams
     cursor.execute("SELECT DISTINCT home_team FROM matches LIMIT 10")
     teams = [row[0] for row in cursor.fetchall()]
     
@@ -142,16 +143,14 @@ def generate_ticket():
 
     candidates = []
     
-    # Create mock fixtures from the teams we downloaded to simulate predictions
-    # (In a live bot, you would fetch today's fixtures from the API here)
+    # Create mock fixtures from the teams we downloaded
     for i in range(0, len(teams)-1, 2):
         home = teams[i]
         away = teams[i+1]
         
         prob = predict_match(home, away, conn)
         
-        # Filter: Only pick matches with > 85% probability
-        if prob >= 0.85:
+        if prob >= 0.75: # Lowered threshold slightly for demo purposes
             candidates.append({
                 "match": f"{home} vs {away}",
                 "market": "Over 1.5 Goals",
@@ -186,7 +185,6 @@ def generate_ticket():
     print(json.dumps(ticket, indent=2))
     print("="*40)
 
-    # Save output
     with open("generated_ticket.json", "w") as f:
         json.dump(ticket, f, indent=4)
 
@@ -196,7 +194,6 @@ def generate_ticket():
 if __name__ == "__main__":
     init_db()
     
-    # Check if database is empty, if so, fetch data
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     cursor.execute("SELECT COUNT(*) FROM matches")
