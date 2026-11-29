@@ -16,13 +16,14 @@ API_HOST = "api.football-data.org"
 DB_NAME = "football_data.db"
 HEADERS = {'X-Auth-Token': API_TOKEN}
 
-# Expanded to the Top 5 European Leagues
+# Top 6 European Leagues for maximum variety
 COMPETITIONS = {
-    "PL": "Premier League",
-    "PD": "La Liga",
-    "SA": "Serie A",
-    "BL1": "Bundesliga",
-    "FL1": "Ligue 1"
+    "PL": "Premier League (England)",
+    "PD": "La Liga (Spain)",
+    "SA": "Serie A (Italy)",
+    "BL1": "Bundesliga (Germany)",
+    "FL1": "Ligue 1 (France)",
+    "DED": "Eredivisie (Netherlands)"
 }
 
 # ==========================================
@@ -51,24 +52,23 @@ def get_team_strength(team_name):
     ''', (team_name, team_name, team_name, team_name))
     row = cursor.fetchone()
     conn.close()
-    # If we don't have stats for a foreign team, use a realistic baseline of 1.3 goals scored, 1.3 conceded
     return (1.3, 1.3) if row[2] == 0 else (row[0] / row[2], row[1] / row[2])
 
 # ==========================================
-# 3. THE TIPSTER ENGINE (MEGA PARLAY)
+# 3. THE TIPSTER ENGINE (LEAGUE DIVERSIFIER)
 # ==========================================
 def generate_tipster_ticket():
-    print("Scanning top 5 European Leagues for today's Mega Parlay...")
+    print("Scanning 6 European Leagues for a diverse Mega Parlay...")
     
-    # Look at the next 3 days to ensure we find enough games
     now = datetime.now(timezone.utc)
     date_from = now.strftime('%Y-%m-%d')
     date_to = (now + timedelta(days=3)).strftime('%Y-%m-%d')
 
-    all_candidates = []
+    # Dictionary to hold the BEST pick from each league
+    best_by_league = {}
 
     for comp_id, comp_name in COMPETITIONS.items():
-        print(f"Fetching {comp_name}...")
+        print(f"Scanning {comp_name}...")
         url = f"https://{API_HOST}/v4/competitions/{comp_id}/matches"
         params = {"status": "SCHEDULED", "dateFrom": date_from, "dateTo": date_to}
         
@@ -76,11 +76,12 @@ def generate_tipster_ticket():
             res = requests.get(url, headers=HEADERS, params=params, timeout=15)
             if res.status_code == 200:
                 fixtures = res.json().get("matches", [])
-                print(f"Found {len(fixtures)} matches in {comp_name}.")
             else:
                 continue
         except Exception:
             continue
+
+        league_candidates = []
 
         for fix in fixtures:
             home = fix['homeTeam']['name']
@@ -92,61 +93,72 @@ def generate_tipster_ticket():
             h_xg = (h_scored + a_conceded) / 2 * 1.15
             a_xg = (a_scored + h_conceded) / 2 * 0.95
             
-            prob_home_or_draw = 0
-            prob_away_or_draw = 0
-            prob_over_1_5 = 0
+            # Calculate probabilities for multiple markets
+            markets = {
+                "1X": 0, "X2": 0, "Over 1.5": 0, "Over 2.5": 0, "GG": 0
+            }
             
             for h in range(6):
                 for a in range(6):
                     p = poisson_pmf(h, h_xg) * poisson_pmf(a, a_xg)
-                    if h >= a: prob_home_or_draw += p
-                    if a >= h: prob_away_or_draw += p
-                    if (h + a) > 1.5: prob_over_1_5 += p
+                    if h >= a: markets["1X"] += p
+                    if a >= h: markets["X2"] += p
+                    if (h + a) > 1.5: markets["Over 1.5"] += p
+                    if (h + a) > 2.5: markets["Over 2.5"] += p
+                    if h > 0 and a > 0: markets["GG"] += p
 
-            # We lowered the threshold to 70% to build a 5-6 leg parlay
-            best_market = None
+            # Find the best market for this specific match (Threshold: 60%)
+            best_market_name = None
             best_prob = 0
             
-            if prob_home_or_draw >= 0.70 and prob_home_or_draw > best_prob:
-                best_market = f"{home} or Draw (1X)"
-                best_prob = prob_home_or_draw
-            if prob_away_or_draw >= 0.70 and prob_away_or_draw > best_prob:
-                best_market = f"{away} or Draw (X2)"
-                best_prob = prob_away_or_draw
-            if prob_over_1_5 >= 0.70 and prob_over_1_5 > best_prob:
-                best_market = "Over 1.5 Goals"
-                best_prob = prob_over_1_5
+            for m_name, m_prob in markets.items():
+                # We want a good balance of safety and odds. 
+                # We'll look for probabilities between 60% and 85%
+                if 0.60 <= m_prob <= 0.85 and m_prob > best_prob:
+                    best_prob = m_prob
+                    best_market_name = m_name
 
-            if best_market:
-                # Calculate estimated odds (Fair odds = 1 / prob, then apply 5% bookie margin)
-                fair_odds = 1 / best_prob
-                estimated_bookie_odds = round(fair_odds * 0.95, 2)
+            if best_market_name:
+                # Format the market name for the message
+                if best_market_name == "1X":
+                    display_market = f"{home} or Draw (1X)"
+                elif best_market_name == "X2":
+                    display_market = f"{away} or Draw (X2)"
+                elif best_market_name == "GG":
+                    display_market = "Both Teams to Score (GG)"
+                else:
+                    display_market = f"{best_market_name} Goals"
+
+                # Calculate estimated odds (Fair odds = 1 / prob, add 5% margin)
+                estimated_odds = round((1 / best_prob) * 0.95, 2)
                 
-                # Don't include odds below 1.10 (not worth it)
-                if estimated_bookie_odds >= 1.10:
-                    all_candidates.append({
-                        "league": comp_name,
-                        "match": f"{home} vs {away}",
-                        "market": best_market,
-                        "prob": best_prob,
-                        "odds": estimated_bookie_odds,
-                        "date": fix['utcDate']
-                    })
+                league_candidates.append({
+                    "league": comp_name,
+                    "match": f"{home} vs {away}",
+                    "market": display_market,
+                    "prob": best_prob,
+                    "odds": estimated_odds,
+                    "date": fix['utcDate']
+                })
 
-    if not all_candidates:
-        print("No qualifying games found for a parlay.")
+        # Sort the league's candidates by probability and take the top 1
+        if league_candidates:
+            league_candidates.sort(key=lambda x: x["prob"], reverse=True)
+            best_by_league[comp_name] = league_candidates[0]
+
+    # Convert dictionary to a list of the best picks
+    top_picks = list(best_by_league.values())
+
+    if len(top_picks) < 3:
+        print("Not enough leagues had qualifying games today.")
         return
-
-    # Sort by highest probability (safest first) and pick the Top 6
-    all_candidates.sort(key=lambda x: x["prob"], reverse=True)
-    top_picks = all_candidates[:6]
 
     # Calculate Joint Probability and Joint Odds
     joint_prob = math.prod([bet['prob'] for bet in top_picks])
     joint_odds = math.prod([bet['odds'] for bet in top_picks])
 
     # Format the Telegram Message
-    msg = "🔥 *TODAY'S MEGA PARLAY* 🔥\n"
+    msg = "🔥 *TODAY'S EUROPEAN MEGA PARLAY* 🔥\n"
     msg += f"💰 *Estimated Odds: ~{joint_odds:.2f}*\n"
     msg += f"📊 Joint Probability: *{joint_prob*100:.1f}%*\n"
     msg += "➖➖➖➖➖➖➖➖➖➖\n\n"
@@ -162,14 +174,12 @@ def generate_tipster_ticket():
     msg += "👉 _Bet responsibly. Join our VIP for premium single bets._"
 
     send_telegram_message(msg)
-    print("Mega Parlay sent!")
+    print("Diverse Mega Parlay sent!")
 
 # ==========================================
 # 4. MAIN LOOP
 # ==========================================
 if __name__ == "__main__":
-    # We need to ensure we have some baseline data. 
-    # Since we expanded leagues, if a team isn't in the DB, it defaults to average.
     while True:
         generate_tipster_ticket()
         print("Sleeping for 12 hours...")
