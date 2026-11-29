@@ -27,8 +27,16 @@ SEASON = 2023
 HEADERS = {'X-Auth-Token': API_TOKEN}
 
 # ==========================================
-# 2. TELEGRAM NOTIFIER
+# 2. HELPER FUNCTIONS
 # ==========================================
+def normalize_name(name):
+    """Removes 'FC' and punctuation to match team names across different APIs."""
+    if not name: return ""
+    name = name.lower()
+    name = name.replace(" fc", "").replace("afc ", "").replace(" and ", " & ")
+    name = name.replace(".", "").replace("-", " ").strip()
+    return name
+
 def send_telegram_message(text):
     if TELEGRAM_TOKEN == "YOUR_TELEGRAM_TOKEN" or TELEGRAM_CHAT_ID == "YOUR_CHAT_ID":
         print("Telegram credentials missing. Skipping notification.")
@@ -60,7 +68,6 @@ def init_db():
     ''')
     conn.commit()
     conn.close()
-    print("Database initialized.")
 
 def save_matches_to_db(matches):
     conn = sqlite3.connect(DB_NAME)
@@ -111,7 +118,6 @@ def fetch_upcoming_fixtures(days_ahead=14):
         return []
 
 def fetch_odds():
-    """Fetches live Over/Under odds from The Odds API."""
     print("Fetching live odds from The Odds API...")
     url = "https://api.the-odds-api.com/v4/sports/soccer_epl/odds"
     params = {
@@ -123,7 +129,10 @@ def fetch_odds():
     try:
         response = requests.get(url, params=params, timeout=15)
         response.raise_for_status()
-        return response.json()
+        data = response.json()
+        if not data:
+            print("Odds API returned no data. The league might not have upcoming games.")
+        return data
     except Exception as e:
         print(f"Failed to fetch odds: {e}")
         return []
@@ -162,27 +171,18 @@ def predict_match(home_team, away_team, conn):
 # 6. DE-VIG & KELLY CRITERION FUNCTIONS
 # ==========================================
 def de_vig(over_odds, under_odds):
-    """
-    Removes the bookmaker's margin to find fair probability.
-    Uses the proportional de-vigging method.
-    """
+    """Removes the bookmaker's margin to find fair probability."""
     over_implied = 1 / over_odds
     under_implied = 1 / under_odds
     total_implied = over_implied + under_implied
     return over_implied / total_implied
 
 def calculate_kelly_stake(model_prob, odds):
-    """
-    Calculates the optimal stake using the Fractional Kelly Criterion.
-    """
     b = odds - 1
     p = model_prob
     q = 1 - p
     kelly_f = (b * p - q) / b
-    
-    if kelly_f <= 0:
-        return 0.0  # No edge, no bet
-    
+    if kelly_f <= 0: return 0.0
     stake = kelly_f * BANKROLL * KELLY_FRACTION
     return round(max(0, stake), 2)
 
@@ -191,33 +191,32 @@ def calculate_kelly_stake(model_prob, odds):
 # ==========================================
 def generate_ticket():
     upcoming_fixtures = fetch_upcoming_fixtures(days_ahead=14)
-    if not upcoming_fixtures:
-        print("No upcoming fixtures found.")
-        return
+    if not upcoming_fixtures: return
 
     live_odds_data = fetch_odds()
-    if not live_odds_data:
-        print("No live odds available. Cannot calculate value.")
-        return
+    if not live_odds_data: return
 
-    # Build a lookup dictionary for odds based on team names
+    # Build lookup dictionary with normalized names
     odds_lookup = {}
     for event in live_odds_data:
-        home = event.get('home_team')
-        away = event.get('away_team')
-        if not home or not away: continue
+        home_norm = normalize_name(event.get('home_team', ''))
+        away_norm = normalize_name(event.get('away_team', ''))
+        key = (home_norm, away_norm)
         
         for bookmaker in event.get('bookmakers', []):
             for market in bookmaker.get('markets', []):
                 if market['key'] == 'totals':
+                    over_odds = None
+                    under_odds = None
                     for outcome in market.get('outcomes', []):
-                        if outcome.get('point') == 1.5 and outcome.get('name') == 'Over':
-                            key = (home.lower(), away.lower())
-                            if key not in odds_lookup:
-                                odds_lookup[key] = outcome['price']
-                            else:
-                                # Keep the best available odds
-                                odds_lookup[key] = max(odds_lookup[key], outcome['price'])
+                        if outcome.get('point') == 1.5:
+                            if outcome.get('name') == 'Over': over_odds = outcome['price']
+                            elif outcome.get('name') == 'Under': under_odds = outcome['price']
+                    
+                    if over_odds and under_odds:
+                        # Keep the best available odds if multiple bookies exist
+                        if key not in odds_lookup or over_odds > odds_lookup[key]['over']:
+                            odds_lookup[key] = {'over': over_odds, 'under': under_odds}
 
     conn = sqlite3.connect(DB_NAME)
     candidates = []
@@ -226,67 +225,51 @@ def generate_ticket():
         home = fix['homeTeam']['name']
         away = fix['awayTeam']['name']
         
-        # Predict probability using our model
         model_prob = predict_match(home, away, conn)
         
-        # Find matching odds
-        match_key = (home.lower(), away.lower())
-        over_odds = odds_lookup.get(match_key)
+        # Use normalized names for lookup
+        match_key = (normalize_name(home), normalize_name(away))
+        odds_data = odds_lookup.get(match_key)
         
-        if not over_odds:
+        if not odds_data:
             continue
             
-        # Calculate fair probability (de-vigged)
-        # We need both Over and Under to de-vig, but The Odds API might only have Over.
-        # For simplicity, we assume a standard margin if Under is missing, or we fetch both.
-        # Here, we'll use a placeholder Under odds if not found for the de-vig calculation.
-        # A more robust implementation would fetch both.
-        under_odds = 1.90  # Placeholder average for Under 1.5
-        fair_prob = de_vig(over_odds, under_odds)
-        
-        # Calculate Edge
+        fair_prob = de_vig(odds_data['over'], odds_data['under'])
         edge = model_prob - fair_prob
-        
-        # Calculate Kelly Stake
-        stake = calculate_kelly_stake(model_prob, over_odds)
+        stake = calculate_kelly_stake(model_prob, odds_data['over'])
         
         # Filter for VALUE bets only (Edge > 2% and Stake > 0)
         if edge > 0.02 and stake > 0:
             candidates.append({
-                "home": home,
-                "away": away,
+                "home": home, "away": away,
                 "match": f"{home} vs {away}",
                 "market": "Over 1.5 Goals",
                 "model_prob": round(model_prob, 4),
                 "fair_prob": round(fair_prob, 4),
                 "edge": round(edge, 4),
-                "odds": over_odds,
+                "odds": odds_data['over'],
                 "stake": stake,
                 "utc_date": fix['utcDate']
             })
 
     conn.close()
     
-    # Sort by highest edge
+    if not candidates:
+        print("No value bets found today. The bookmakers have priced the market efficiently.")
+        return
+        
     candidates.sort(key=lambda x: x["edge"], reverse=True)
     
     # Build ticket (preventing duplicate teams)
     ticket_legs = []
     used_teams = set()
     for cand in candidates:
-        if cand['home'] in used_teams or cand['away'] in used_teams:
-            continue
+        if cand['home'] in used_teams or cand['away'] in used_teams: continue
         ticket_legs.append(cand)
         used_teams.add(cand['home'])
         used_teams.add(cand['away'])
-        if len(ticket_legs) == 3:
-            break
+        if len(ticket_legs) == 3: break
 
-    if not ticket_legs:
-        print("No value bets found today. The bookmakers have priced the market efficiently.")
-        return
-
-    # Calculate Joint Probability and Joint Odds
     joint_prob = 1.0
     joint_odds = 1.0
     total_stake = 0.0
@@ -307,7 +290,7 @@ def generate_ticket():
     with open("generated_ticket.json", "w") as f:
         json.dump(ticket, f, indent=4)
 
-    # --- FORMAT TELEGRAM MESSAGE ---
+    # FORMAT TELEGRAM
     telegram_msg = f"🏆 *{ticket['ticket_name']}* 🏆\n"
     telegram_msg += f"🎟️ ID: `{ticket['ticket_id']}`\n"
     telegram_msg += f"📊 Joint Probability: *{ticket['joint_probability']*100:.1f}%*\n"
@@ -339,7 +322,6 @@ if __name__ == "__main__":
     conn.close()
     
     if count == 0:
-        print("Database empty. Fetching historical data...")
         fetch_historical_data()
     
     generate_ticket()
