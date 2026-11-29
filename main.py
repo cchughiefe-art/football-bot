@@ -18,7 +18,7 @@ ODDS_API_KEY = os.environ.get("ODDS_API_KEY", "YOUR_ODDS_API_KEY")
 
 BANKROLL = float(os.environ.get("BANKROLL", 1000.0))
 KELLY_FRACTION = 0.25  
-MIN_EDGE = 0.02 # 2% minimum edge to qualify as a value bet
+MIN_EDGE = 0.02 
 
 API_HOST = "api.football-data.org"
 DB_NAME = "football_data.db"
@@ -38,22 +38,21 @@ def normalize_name(name):
     return name
 
 def send_telegram_message(text):
-    if TELEGRAM_TOKEN == "YOUR_TELEGRAM_TOKEN" or TELEGRAM_CHAT_ID == "YOUR_CHAT_ID":
-        return
+    if TELEGRAM_TOKEN == "YOUR_TELEGRAM_TOKEN" or TELEGRAM_CHAT_ID == "YOUR_CHAT_ID": return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "Markdown"}
     try:
         requests.post(url, json=payload, timeout=10)
-        print("Telegram notification sent successfully!")
     except Exception as e:
-        print(f"Failed to send Telegram message: {e}")
+        print(f"Telegram error: {e}")
 
 # ==========================================
-# 3. DATABASE SETUP
+# 3. DATABASE SETUP (UPDATED)
 # ==========================================
 def init_db():
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
+    # Table for historical model training
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS matches (
             fixture_id INTEGER PRIMARY KEY,
@@ -64,13 +63,26 @@ def init_db():
             away_goals INTEGER
         )
     ''')
+    # NEW: Table for tracking pending bets
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS pending_bets (
+            bet_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fixture_id INTEGER,
+            date TEXT,
+            home_team TEXT,
+            away_team TEXT,
+            market TEXT,
+            odds REAL,
+            stake REAL,
+            status TEXT DEFAULT 'PENDING'
+        )
+    ''')
     conn.commit()
     conn.close()
 
 def save_matches_to_db(matches):
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
-    added = 0
     for m in matches:
         if m.get('status') == 'FINISHED' and m.get('score', {}).get('fullTime', {}).get('home') is not None:
             cursor.execute('''
@@ -78,7 +90,6 @@ def save_matches_to_db(matches):
                 VALUES (?, ?, ?, ?, ?, ?)
             ''', (m['id'], m['utcDate'], m['homeTeam']['name'], m['awayTeam']['name'],
                   m['score']['fullTime']['home'], m['score']['fullTime']['away']))
-            if cursor.rowcount > 0: added += 1
     conn.commit()
     conn.close()
 
@@ -97,32 +108,38 @@ def fetch_historical_data():
 
 def fetch_upcoming_fixtures(days_ahead=14):
     now = datetime.now(timezone.utc)
-    date_from = now.strftime('%Y-%m-%d')
-    date_to = (now + timedelta(days=days_ahead)).strftime('%Y-%m-%d')
     url = f"https://{API_HOST}/v4/competitions/{COMPETITION_ID}/matches"
-    params = {"status": "SCHEDULED", "dateFrom": date_from, "dateTo": date_to}
+    params = {"status": "SCHEDULED", "dateFrom": now.strftime('%Y-%m-%d'), 
+              "dateTo": (now + timedelta(days=days_ahead)).strftime('%Y-%m-%d')}
     try:
         response = requests.get(url, headers=HEADERS, params=params, timeout=15)
-        response.raise_for_status()
         return response.json().get("matches", [])
-    except Exception as e:
+    except Exception:
+        return []
+
+def fetch_finished_matches_for_results():
+    """Fetches matches that finished in the last 3 days to check our bets."""
+    now = datetime.now(timezone.utc)
+    date_from = (now - timedelta(days=3)).strftime('%Y-%m-%d')
+    url = f"https://{API_HOST}/v4/competitions/{COMPETITION_ID}/matches"
+    params = {"status": "FINISHED", "dateFrom": date_from, "dateTo": now.strftime('%Y-%m-%d')}
+    try:
+        response = requests.get(url, headers=HEADERS, params=params, timeout=15)
+        return response.json().get("matches", [])
+    except Exception:
         return []
 
 def fetch_odds():
-    print("Fetching live odds (1X2 & Totals)...")
     url = "https://api.the-odds-api.com/v4/sports/soccer_epl/odds"
-    # We now ask for BOTH h2h (1X2) and totals (Over/Under)
     params = {"api_key": ODDS_API_KEY, "regions": "uk", "markets": "h2h,totals", "oddsFormat": "decimal"}
     try:
         response = requests.get(url, params=params, timeout=15)
-        response.raise_for_status()
-        return response.json()
-    except Exception as e:
-        print(f"Failed to fetch odds: {e}")
+        return response.json() if response.status_code == 200 else []
+    except Exception:
         return []
 
 # ==========================================
-# 5. THE ALL-MARKETS POISSON MODEL
+# 5. FEATURE ENGINEERING & MODELING
 # ==========================================
 def calculate_team_strength(team_name, conn):
     cursor = conn.cursor()
@@ -132,209 +149,210 @@ def calculate_team_strength(team_name, conn):
                COUNT(*) FROM matches WHERE home_team = ? OR away_team = ?
     ''', (team_name, team_name, team_name, team_name))
     row = cursor.fetchone()
-    if row[2] == 0: return 1.0, 1.0
-    return row[0] / row[2], row[1] / row[2]
+    return (1.0, 1.0) if row[2] == 0 else (row[0] / row[2], row[1] / row[2])
 
 def predict_all_markets(home_team, away_team, conn):
-    """Calculates probabilities for 1X2, Over/Under 2.5, and GG/NG."""
     home_scored, home_conceded = calculate_team_strength(home_team, conn)
     away_scored, away_conceded = calculate_team_strength(away_team, conn)
-    
     home_xg = (home_scored + away_conceded) / 2 * 1.15
     away_xg = (away_scored + home_conceded) / 2 * 0.95
     
-    max_goals = 5
-    markets = {
-        "Home Win": 0, "Draw": 0, "Away Win": 0,
-        "Over 2.5 Goals": 0, "Under 2.5 Goals": 0,
-        "GG (Yes)": 0, "NG (No)": 0
-    }
-    
-    for h in range(max_goals + 1):
-        for a in range(max_goals + 1):
+    markets = {"Home Win": 0, "Draw": 0, "Away Win": 0, "Over 2.5 Goals": 0, "Under 2.5 Goals": 0, "GG (Yes)": 0, "NG (No)": 0}
+    for h in range(6):
+        for a in range(6):
             prob = poisson.pmf(h, home_xg) * poisson.pmf(a, away_xg)
-            
-            # 1X2
             if h > a: markets["Home Win"] += prob
             elif h == a: markets["Draw"] += prob
             else: markets["Away Win"] += prob
-            
-            # Totals
             if (h + a) > 2.5: markets["Over 2.5 Goals"] += prob
             else: markets["Under 2.5 Goals"] += prob
-            
-            # GG/NG (Both Teams to Score)
             if h > 0 and a > 0: markets["GG (Yes)"] += prob
             else: markets["NG (No)"] += prob
-
     return markets
 
 # ==========================================
-# 6. ODDS PARSING & DE-VIGGING
+# 6. DE-VIG & KELLY FUNCTIONS
 # ==========================================
 def de_vig_2way(odds_a, odds_b):
-    imp_a = 1 / odds_a
-    imp_b = 1 / odds_b
-    total = imp_a + imp_b
-    return imp_a / total
+    imp_a, imp_b = 1 / odds_a, 1 / odds_b
+    return imp_a / (imp_a + imp_b)
 
 def de_vig_3way(odds_h, odds_d, odds_a):
     imp_h, imp_d, imp_a = 1/odds_h, 1/odds_d, 1/odds_a
     total = imp_h + imp_d + imp_a
-    return imp_h / total, imp_d / total, imp_a / total
+    return imp_h/total, imp_d/total, imp_a/total
 
 def calculate_kelly_stake(model_prob, odds):
     b = odds - 1
     kelly_f = (b * model_prob - (1 - model_prob)) / b
-    if kelly_f <= 0: return 0.0
-    return round(kelly_f * BANKROLL * KELLY_FRACTION, 2)
+    return round(kelly_f * BANKROLL * KELLY_FRACTION, 2) if kelly_f > 0 else 0.0
 
 # ==========================================
-# 7. TICKET GENERATION (THE VALUE ENGINE)
+# 7. NEW: RESULT CHECKER (SETTLEMENT ENGINE)
+# ==========================================
+def check_past_results():
+    print("Checking results for pending bets...")
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    
+    # Get pending bets
+    cursor.execute("SELECT bet_id, fixture_id, home_team, away_team, market, odds, stake FROM pending_bets WHERE status = 'PENDING'")
+    pending_bets = cursor.fetchall()
+    
+    if not pending_bets:
+        print("No pending bets to check.")
+        conn.close()
+        return
+
+    finished_matches = fetch_finished_matches_for_results()
+    
+    for bet in pending_bets:
+        bet_id, f_id, h_team, a_team, market, odds, stake = bet
+        
+        # Find the matching finished game
+        match = next((m for m in finished_matches if m['id'] == f_id), None)
+        
+        if not match or match['status'] != 'FINISHED':
+            continue # Match hasn't finished yet
+            
+        h_goals = match['score']['fullTime']['home']
+        a_goals = match['score']['fullTime']['away']
+        total_goals = h_goals + a_goals
+        
+        # Evaluate the bet
+        won = False
+        if market == "Home Win" and h_goals > a_goals: won = True
+        elif market == "Away Win" and a_goals > h_goals: won = True
+        elif market == "Draw" and h_goals == a_goals: won = True
+        elif market == "Over 2.5 Goals" and total_goals > 2.5: won = True
+        elif market == "Under 2.5 Goals" and total_goals < 2.5: won = True
+        elif market == "GG (Yes)" and h_goals > 0 and a_goals > 0: won = True
+        elif market == "NG (No)" and (h_goals == 0 or a_goals == 0): won = True
+        
+        status = "WON" if won else "LOST"
+        profit = (stake * odds) - stake if won else -stake
+        
+        # Update Database
+        cursor.execute("UPDATE pending_bets SET status = ? WHERE bet_id = ?", (status, bet_id))
+        
+        # Send Telegram Notification
+        emoji = "✅" if won else "❌"
+        result_msg = f"{emoji} *BET {status}*\n"
+        result_msg += f"🏟️ {h_team} {h_goals} - {a_goals} {a_team}\n"
+        result_msg += f"🎯 Market: {market}\n"
+        result_msg += f"💵 Stake: ${stake:.2f} | Odds: {odds:.2f}\n"
+        result_msg += f"📊 Profit: *{'$' if profit > 0 else '-$'}{abs(profit):.2f}*"
+        
+        send_telegram_message(result_msg)
+        print(f"Result checked: {h_team} vs {a_team} ({market}) -> {status}")
+
+    conn.commit()
+    conn.close()
+
+# ==========================================
+# 8. TICKET GENERATION & SAVING PENDING BETS
 # ==========================================
 def generate_ticket():
     fixtures = fetch_upcoming_fixtures(14)
-    if not fixtures: return
     odds_data = fetch_odds()
-    if not odds_data: return
+    if not fixtures or not odds_data: return
 
     conn = sqlite3.connect(DB_NAME)
     candidates = []
 
     for fix in fixtures:
-        home = fix['homeTeam']['name']
-        away = fix['awayTeam']['name']
-        
-        # 1. Get probabilities for all markets
+        home, away = fix['homeTeam']['name'], fix['awayTeam']['name']
         model_probs = predict_all_markets(home, away, conn)
         
-        # 2. Find matching odds from The Odds API
         h_norm, a_norm = normalize_name(home), normalize_name(away)
         match_event = next((e for e in odds_data if normalize_name(e['home_team']) == h_norm and normalize_name(e['away_team']) == a_norm), None)
-        
         if not match_event: continue
 
-        # 3. Extract bookmaker odds
         bookie_odds = {}
         for bookie in match_event.get('bookmakers', []):
-            for market in bookie.get('markets', []):
-                if market['key'] == 'h2h':
-                    outcomes = {o['name'].lower(): o['price'] for o in market['outcomes']}
-                    if h_norm in outcomes and 'draw' in outcomes and a_norm in outcomes:
-                        bookie_odds['h2h'] = (outcomes[h_norm], outcomes['draw'], outcomes[a_norm])
-                elif market['key'] == 'totals':
-                    outcomes = {o['name'].lower(): o['price'] for o in market['outcomes'] if o.get('point') == 2.5}
-                    if 'over' in outcomes and 'under' in outcomes:
-                        bookie_odds['totals'] = (outcomes['over'], outcomes['under'])
+            for mkt in bookie.get('markets', []):
+                if mkt['key'] == 'h2h':
+                    outs = {o['name'].lower(): o['price'] for o in mkt['outcomes']}
+                    if h_norm in outs and 'draw' in outs and a_norm in outs:
+                        bookie_odds['h2h'] = (outs[h_norm], outs['draw'], outs[a_norm])
+                elif mkt['key'] == 'totals':
+                    outs = {o['name'].lower(): o['price'] for o in mkt['outcomes'] if o.get('point') == 2.5}
+                    if 'over' in outs and 'under' in outs:
+                        bookie_odds['totals'] = (outs['over'], outs['under'])
 
-        # 4. Calculate Edges for available markets
-        # Check 1X2
+        # Evaluate 1X2
         if 'h2h' in bookie_odds:
             oh, od, oa = bookie_odds['h2h']
             fair_h, fair_d, fair_a = de_vig_3way(oh, od, oa)
-            
-            for market_name, m_prob, f_prob, odd in [
-                ("Home Win", model_probs["Home Win"], fair_h, oh),
-                ("Draw", model_probs["Draw"], fair_d, od),
-                ("Away Win", model_probs["Away Win"], fair_a, oa)
-            ]:
-                edge = m_prob - f_prob
-                if edge > MIN_EDGE:
-                    candidates.append({
-                        "match": f"{home} vs {away}", "market": market_name,
-                        "model_prob": round(m_prob, 4), "fair_prob": round(f_prob, 4),
-                        "edge": round(edge, 4), "odds": odd, 
-                        "stake": calculate_kelly_stake(m_prob, odd), "utc_date": fix['utcDate']
-                    })
+            for m_name, m_prob, f_prob, odd in [("Home Win", model_probs["Home Win"], fair_h, oh), ("Draw", model_probs["Draw"], fair_d, od), ("Away Win", model_probs["Away Win"], fair_a, oa)]:
+                if m_prob - f_prob > MIN_EDGE:
+                    candidates.append({"fix_id": fix['id'], "home": home, "away": away, "match": f"{home} vs {away}", "market": m_name, "model_prob": round(m_prob, 4), "edge": round(m_prob - f_prob, 4), "odds": odd, "stake": calculate_kelly_stake(m_prob, odd), "utc_date": fix['utcDate']})
 
-        # Check Totals
+        # Evaluate Totals
         if 'totals' in bookie_odds:
             oo, ou = bookie_odds['totals']
             fair_over = de_vig_2way(oo, ou)
-            fair_under = 1 - fair_over
-            
-            for market_name, m_prob, f_prob, odd in [
-                ("Over 2.5 Goals", model_probs["Over 2.5 Goals"], fair_over, oo),
-                ("Under 2.5 Goals", model_probs["Under 2.5 Goals"], fair_under, ou)
-            ]:
-                edge = m_prob - f_prob
-                if edge > MIN_EDGE:
-                    candidates.append({
-                        "match": f"{home} vs {away}", "market": market_name,
-                        "model_prob": round(m_prob, 4), "fair_prob": round(f_prob, 4),
-                        "edge": round(edge, 4), "odds": odd, 
-                        "stake": calculate_kelly_stake(m_prob, odd), "utc_date": fix['utcDate']
-                    })
+            for m_name, m_prob, f_prob, odd in [("Over 2.5 Goals", model_probs["Over 2.5 Goals"], fair_over, oo), ("Under 2.5 Goals", model_probs["Under 2.5 Goals"], 1 - fair_over, ou)]:
+                if m_prob - f_prob > MIN_EDGE:
+                    candidates.append({"fix_id": fix['id'], "home": home, "away": away, "match": f"{home} vs {away}", "market": m_name, "model_prob": round(m_prob, 4), "edge": round(m_prob - f_prob, 4), "odds": odd, "stake": calculate_kelly_stake(m_prob, odd), "utc_date": fix['utcDate']})
 
-    conn.close()
-    
     if not candidates:
-        print("No value bets found across all markets today.")
+        print("No value bets found.")
+        conn.close()
         return
 
-    # Sort by highest Edge and build ticket (no duplicate teams)
+    # Build Ticket
     candidates.sort(key=lambda x: x["edge"], reverse=True)
-    ticket_legs = []
-    used_teams = set()
-    
+    ticket_legs, used_teams = [], set()
     for cand in candidates:
-        h, a = cand["match"].split(" vs ")
-        if h in used_teams or a in used_teams: continue
+        if cand["home"] in used_teams or cand["away"] in used_teams: continue
         ticket_legs.append(cand)
-        used_teams.add(h); used_teams.add(a)
+        used_teams.add(cand["home"]); used_teams.add(cand["away"])
         if len(ticket_legs) == 3: break
 
+    # Save to Database as PENDING
+    for leg in ticket_legs:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO pending_bets (fixture_id, date, home_team, away_team, market, odds, stake)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        ''', (leg['fix_id'], leg['utc_date'], leg['home'], leg['away'], leg['market'], leg['odds'], leg['stake']))
+    conn.commit()
+    conn.close()
+
+    # Send Telegram
     joint_prob = np.prod([leg['model_prob'] for leg in ticket_legs])
     joint_odds = np.prod([leg['odds'] for leg in ticket_legs])
     total_stake = sum([leg['stake'] for leg in ticket_legs])
 
-    ticket = {
-        "ticket_name": "MULTI-MARKET VALUE TICKET",
-        "ticket_id": f"BP{int(time.time())}-VALUE1",
-        "legs": ticket_legs,
-        "joint_probability": round(joint_prob, 4),
-        "joint_odds": round(joint_odds, 2),
-        "total_stake": round(total_stake, 2)
-    }
+    telegram_msg = f"🏆 *MULTI-MARKET VALUE TICKET* 🏆\n"
+    telegram_msg += f"📊 Joint Prob: *{joint_prob*100:.1f}%* | 💰 Odds: *{joint_odds:.2f}*\n"
+    telegram_msg += f"💵 Total Stake: *${total_stake:.2f}*\n➖➖➖➖➖➖➖➖➖➖\n\n"
+    for i, leg in enumerate(ticket_legs, 1):
+        telegram_msg += f"{i}️⃣ *{leg['match']}*\n🎯 {leg['market']} @ *{leg['odds']:.2f}*\n📈 Edge: *+{leg['edge']*100:.1f}%*\n\n"
     
-    with open("generated_ticket.json", "w") as f:
-        json.dump(ticket, f, indent=4)
-
-    # FORMAT TELEGRAM
-    telegram_msg = f"🏆 *{ticket['ticket_name']}* 🏆\n"
-    telegram_msg += f"🎟️ ID: `{ticket['ticket_id']}`\n"
-    telegram_msg += f"📊 Joint Prob: *{ticket['joint_probability']*100:.1f}%*\n"
-    telegram_msg += f"💰 Joint Odds: *{ticket['joint_odds']:.2f}*\n"
-    telegram_msg += f"💵 Total Stake: *${ticket['total_stake']:.2f}*\n"
-    telegram_msg += "➖➖➖➖➖➖➖➖➖➖\n\n"
-
-    for i, leg in enumerate(ticket['legs'], 1):
-        match_date = datetime.fromisoformat(leg['utc_date'].replace('Z', '+00:00')).strftime('%a, %d %b %H:%M UTC')
-        telegram_msg += f"{i}️⃣ *{leg['match']}*\n"
-        telegram_msg += f"📅 _{match_date}_\n"
-        telegram_msg += f"🎯 Market: *{leg['market']}*\n"
-        telegram_msg += f"➡️ Odds: *{leg['odds']:.2f}* | Edge: *+{leg['edge']*100:.1f}%*\n"
-        telegram_msg += f"💵 Stake: *${leg['stake']:.2f}*\n\n"
-
-    telegram_msg += "✅ _Generated by your AI Bot_"
     send_telegram_message(telegram_msg)
-    print("Multi-market value ticket generated and sent to Telegram.")
+    print("Ticket generated and saved to pending bets.")
 
 # ==========================================
-# 8. MAIN LOOP
+# 9. MAIN LOOP
 # ==========================================
 if __name__ == "__main__":
     init_db()
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) FROM matches")
-    count = cursor.fetchone()[0]
-    conn.close()
     
+    # 1. First, check if we have any pending bets that need settling
+    check_past_results()
+    
+    # 2. Backfill data if empty
+    conn = sqlite3.connect(DB_NAME)
+    count = conn.execute("SELECT COUNT(*) FROM matches").fetchone()[0]
+    conn.close()
     if count == 0:
         fetch_historical_data()
     
+    # 3. Generate new tickets
     generate_ticket()
     
-    print("Bot cycle complete. Sleeping for 24 hours...")
-    time.sleep(86400)
+    print("Bot cycle complete. Sleeping for 12 hours...")
+    # Changed to 12 hours so the bot checks results faster (Twice a day)
+    time.sleep(43200) 
