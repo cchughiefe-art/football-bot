@@ -1,10 +1,9 @@
 import os
 import time
 import sqlite3
+import math
 from datetime import datetime, timedelta, timezone
 import requests
-import numpy as np
-from scipy.stats import poisson
 
 # ==========================================
 # 1. CONFIGURATION
@@ -23,6 +22,11 @@ HEADERS = {'X-Auth-Token': API_TOKEN}
 # ==========================================
 # 2. HELPER FUNCTIONS
 # ==========================================
+def poisson_pmf(k, lam):
+    """Pure Python Poisson Probability Mass Function (No scipy needed!)"""
+    if lam <= 0: return 1.0 if k == 0 else 0.0
+    return (math.exp(-lam) * (lam**k)) / math.factorial(k)
+
 def normalize_name(name):
     if not name: return ""
     name = name.lower()
@@ -32,12 +36,12 @@ def normalize_name(name):
 
 def send_telegram_message(text):
     if TELEGRAM_TOKEN == "YOUR_TELEGRAM_TOKEN" or TELEGRAM_CHAT_ID == "YOUR_CHAT_ID": 
-        print("ERROR: Telegram credentials missing in Environment Variables!")
+        print("ERROR: Telegram credentials missing.")
         return
     
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    print(f"Sending message to Telegram...")
     
-    print(f"Sending message of length {len(text)} to Telegram...")
     for i in range(0, len(text), 4000):
         chunk = text[i:i+4000]
         payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "Markdown"}
@@ -71,7 +75,7 @@ def predict_all_markets(home_team, away_team, conn):
     markets = {"Home Win": 0, "Draw": 0, "Away Win": 0, "Over 2.5": 0, "Under 2.5": 0, "GG": 0, "NG": 0}
     for h in range(6):
         for a in range(6):
-            prob = poisson.pmf(h, home_xg) * poisson.pmf(a, away_xg)
+            prob = poisson_pmf(h, home_xg) * poisson_pmf(a, away_xg)
             if h > a: markets["Home Win"] += prob
             elif h == a: markets["Draw"] += prob
             else: markets["Away Win"] += prob
@@ -100,13 +104,12 @@ def analyze_tomorrow():
     tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).strftime('%Y-%m-%d')
     print(f"Target Date: {tomorrow}")
     
-    # Fetch Fixtures
+    # 1. Fetch Fixtures
     url = f"https://{API_HOST}/v4/competitions/{COMPETITION_ID}/matches"
     params = {"status": "SCHEDULED", "dateFrom": tomorrow, "dateTo": tomorrow}
     try:
         print("Fetching fixtures...")
         res = requests.get(url, headers=HEADERS, params=params, timeout=15)
-        print(f"Fixture API HTTP Status: {res.status_code}")
         res.raise_for_status()
         fixtures = res.json().get("matches", [])
         print(f"Found {len(fixtures)} fixtures.")
@@ -115,11 +118,11 @@ def analyze_tomorrow():
         return
 
     if not fixtures:
-        print("No matches scheduled for tomorrow.")
+        print("No matches scheduled.")
         send_telegram_message(f"📅 *Analysis for Tomorrow ({tomorrow})*\n\nNo matches scheduled.")
         return
 
-    # Fetch Odds
+    # 2. Fetch Odds
     print("Fetching live odds...")
     odds_url = "https://api.the-odds-api.com/v4/sports/soccer_epl/odds"
     odds_params = {"api_key": ODDS_API_KEY, "regions": "uk", "markets": "h2h,totals", "oddsFormat": "decimal"}
@@ -136,7 +139,7 @@ def analyze_tomorrow():
         print(f"ERROR Fetching Odds: {e}")
         odds_data = []
 
-    # Build Report
+    # 3. Build Report
     report = f"📅 *FULL ANALYSIS FOR TOMORROW ({tomorrow})*\n"
     report += f"Found {len(fixtures)} matches.\n➖➖➖➖➖➖➖➖➖➖\n\n"
 
@@ -151,7 +154,6 @@ def analyze_tomorrow():
         
         h_norm, a_norm = normalize_name(home), normalize_name(away)
         
-        # Safely find matching odds
         match_event = None
         for e in odds_data:
             if normalize_name(e.get('home_team', '')) == h_norm and normalize_name(e.get('away_team', '')) == a_norm:
@@ -223,7 +225,5 @@ def analyze_tomorrow():
 # ==========================================
 if __name__ == "__main__":
     analyze_tomorrow()
-    
-    # Keep the bot online so you can read the console
     print("Sleeping for 1 hour to keep the container alive...")
     time.sleep(3600) 
