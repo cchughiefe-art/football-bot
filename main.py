@@ -7,10 +7,15 @@ MERGE NOTES (vs Global Football Bot v2):
          fallback) instead of requests.Session(). CloudFront serves curl
          normally but returns an empty 202 to plain requests/urllib traffic.
          This is the behavior proven in the standalone curl main.py.
+  [FIX]  pcUpcomingEvents params corrected to match what the API actually
+         accepts: sportId + marketId + option=1 + pageSize + pageNum.
+         Dropped productId / timeline / order / 60100 — script 1 proved the
+         minimal set returns 200 (diagnostic with the old set was 422 "Invalid").
+  [FIX]  SB_PAGE_SIZE default 100 (script 1 confirmed pageSize=100 works;
+         v2's "50 cap" comment was stale).
+  [FIX]  DIAGNOSE=1 now tests the real request params, not a stale set.
   [KEEP] Everything else from v2: BSD, Dixon-Coles, time decay, DB,
          Telegram, booking-code POST, diagnostic.
-  [NEW]  SB_PAGE_SIZE env var (default 50, matches v2's "current SportyBet
-         caps"). Set to 100 if you've verified the API still honors it.
 """
 import os
 import time
@@ -55,8 +60,13 @@ DAYS_AHEAD     = int(os.environ.get("DAYS_AHEAD", "7"))
 DIXON_RHO      = float(os.environ.get("DIXON_RHO", "-0.13"))
 HALFLIFE_DAYS  = float(os.environ.get("HALFLIFE_DAYS", "180"))
 MAX_SB_PAGES   = int(os.environ.get("MAX_SB_PAGES", "3"))
-SB_PAGE_SIZE   = int(os.environ.get("SB_PAGE_SIZE", "50"))
+SB_PAGE_SIZE   = int(os.environ.get("SB_PAGE_SIZE", "100"))
 SLEEP_HOURS    = int(os.environ.get("SLEEP_HOURS", "12"))
+
+# Params that pcUpcomingEvents actually accepts (validated against script 1
+# and against the API: bad params → 422 "Invalid", missing option → 422).
+SB_SPORT_ID  = "sr:sport:1"
+SB_MARKET_ID = "1,18,10,29,11,26,36,14"
 
 LEAGUE_MAP   = {}
 _TEAM_STATS  = {}         # {team: [weighted_scored, weighted_conceded, total_weight]}
@@ -455,6 +465,19 @@ def _curl_http(method, url, params=None, json_body=None, headers=None, timeout=2
     return status, body, ""
 
 
+def _sb_upcoming_base(page=None):
+    """The exact param set pcUpcomingEvents accepts. Validated against the API."""
+    base = {
+        "sportId":  SB_SPORT_ID,
+        "marketId": SB_MARKET_ID,
+        "pageSize": SB_PAGE_SIZE,
+        "option":   1,
+    }
+    if page is not None:
+        base["pageNum"] = page
+    return base
+
+
 def fetch_sportybet_events(max_pages=None):
     if max_pages is None:
         max_pages = MAX_SB_PAGES
@@ -462,25 +485,16 @@ def fetch_sportybet_events(max_pages=None):
     all_events = []
     url = f"https://www.sportybet.com/api/{SPORTYBET_REGION}/factsCenter/pcUpcomingEvents"
 
-    base = {
-        "sportId":   "sr:sport:1",
-        "marketId":  "1,18,10,29,11,26,36,14,60100",
-        "pageSize":  SB_PAGE_SIZE,
-        "productId": 3,
-        "timeline":  24,
-        "order":     "0",
-    }
-
     for page in range(1, max_pages + 1):
-        params = dict(base, pageNum=page, _t=int(time.time() * 1000))
+        params = _sb_upcoming_base(page)
+        params["_t"] = int(time.time() * 1000)
         status, body, err = _curl_http("GET", url, params=params,
                                        headers=_sb_headers(), timeout=25)
         print(f"  Page {page}: GET(curl) → {status} ({len(body)}b)"
               + (f" err={err}" if err else ""))
 
         if status == 202 or not body.strip():
-            post_body = dict(base, pageNum=page)
-            post_body["timeline"] = "24"
+            post_body = _sb_upcoming_base(page)
             status, body, err = _curl_http("POST", url, json_body=post_body,
                                            headers=_sb_headers(), timeout=25)
             print(f"  Page {page}: POST(curl) → {status} ({len(body)}b)"
@@ -871,7 +885,7 @@ def generate_tipster_ticket():
 
 
 # ==========================================
-# 11. DIAGNOSTIC (now uses curl path too)
+# 11. DIAGNOSTIC (now uses the real param set)
 # ==========================================
 def diagnose_sportybet():
     print("=" * 60)
@@ -885,8 +899,8 @@ def diagnose_sportybet():
     print()
 
     url = f"https://www.sportybet.com/api/{SPORTYBET_REGION}/factsCenter/pcUpcomingEvents"
-    params = {"sportId": "sr:sport:1", "pageSize": 10, "pageNum": 1,
-              "productId": 3, "timeline": 24, "order": "0"}
+    params = _sb_upcoming_base(page=1)
+    print(f"Params: {params}")
     status, body, err = _curl_http("GET", url, params=params,
                                    headers=_sb_headers(), timeout=20)
     print(f"GET(curl) response: HTTP {status}, {len(body)} bytes"
