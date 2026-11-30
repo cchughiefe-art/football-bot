@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from difflib import get_close_matches
 import requests
 import sqlite3
+import re
 
 # ==========================================
 # 1. CONFIGURATION
@@ -13,15 +14,26 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "YOUR_TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID")
 BSD_API_KEY = os.environ.get("BSD_API_KEY", "YOUR_BSD_KEY")
 
+# SportyBet region: "ng" (Nigeria), "gh" (Ghana), "ke" (Kenya), "ug" (Uganda), etc.
+SPORTYBET_REGION = os.environ.get("SPORTYBET_REGION", "ng")
+ENABLE_SPORTYBET = os.environ.get("ENABLE_SPORTYBET", "true").lower() == "true"
+
 DB_NAME = "football_data.db"
 BSD_HEADERS = {"Authorization": f"Token {BSD_API_KEY}"}
 TSDB_BASE = "https://www.thesportsdb.com/api/v1/json/123"
 
-# Wider ranges = more picks available
-MIN_ODDS = 1.18      # ~80% probability (very safe)
-MAX_ODDS = 2.50      # ~40% probability (good value)
+SPORTYBET_HEADERS = {
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "Current-Country": SPORTYBET_REGION.upper(),
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+}
+
+# Wider odds range = more picks available
+MIN_ODDS = 1.18
+MAX_ODDS = 2.50
 TICKET_SIZE = 10
-DAYS_AHEAD = 7       # Scan 7 days to get enough fixtures
+DAYS_AHEAD = 7
 
 LEAGUE_MAP = {}
 
@@ -44,7 +56,6 @@ def send_telegram_message(text):
             print(f"Telegram Error: {e}")
 
 def format_date(date_val):
-    """Turn BSD ISO date into a clean display string."""
     if not date_val: return "TBD"
     try:
         dt = datetime.fromisoformat(str(date_val).replace('Z', '+00:00'))
@@ -52,8 +63,36 @@ def format_date(date_val):
     except Exception:
         return str(date_val)[:16]
 
+def normalize_team(name):
+    """Aggressive normalization for cross-API team name matching."""
+    if not name: return ""
+    name = name.lower().strip()
+    # Remove common club suffixes/prefixes
+    for token in [" fc", " afc", " cf", " sc", " ac", " as", " ss", " us", " club",
+                  " calcio", " football club", " de futbol", " de fútbol"]:
+        name = name.replace(token, "")
+    # Handle common abbreviations
+    replacements = {
+        "man utd": "manchester united", "man united": "manchester united",
+        "man city": "manchester city", "newcastle utd": "newcastle",
+        "tottenham hotspur": "tottenham", "wolverhampton": "wolves",
+        "nottingham forest": "nottm forest", "sheffield utd": "sheffield united",
+        "sheffield wed": "sheffield wednesday", "west brom": "west bromwich albion",
+        "west ham utd": "west ham", "brighton": "brighton",
+        "atletico madrid": "atl madrid", "athletic bilbao": "ath bilbao",
+        "real betis": "betis", "real sociedad": "sociedad",
+        "borussia dortmund": "dortmund", "borussia monchengladbach": "mgladbach",
+        "bayern munich": "bayern munchen", "psg": "paris saint germain",
+        "inter": "internazionale", "ac milan": "milan",
+    }
+    for old, new in replacements.items():
+        if name == old: return new
+    # Remove punctuation
+    name = re.sub(r"[^a-z0-9 ]", "", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    return name
+
 def load_league_map():
-    """Loads league names, paginating to get as many as possible."""
     global LEAGUE_MAP
     print("Loading league names from BSD...")
     for offset in range(0, 1000, 100):
@@ -61,29 +100,23 @@ def load_league_map():
         params = {"limit": 100, "offset": offset}
         try:
             res = requests.get(url, headers=BSD_HEADERS, params=params, timeout=20)
-            if res.status_code != 200:
-                break
+            if res.status_code != 200: break
             data = res.json()
             leagues = data.get("results", []) if isinstance(data, dict) else data
-            if not leagues:
-                break
+            if not leagues: break
             for lg in leagues:
                 lid = lg.get("id")
                 name = lg.get("name") or lg.get("title") or f"League {lid}"
-                if lid:
-                    LEAGUE_MAP[int(lid)] = name
+                if lid: LEAGUE_MAP[int(lid)] = name
         except Exception as e:
-            print(f"League map error at offset {offset}: {e}")
+            print(f"League map error: {e}")
             break
     print(f"Loaded {len(LEAGUE_MAP)} league names.")
 
 def get_league_name(league_id):
-    if not league_id:
-        return "Global League"
-    try:
-        return LEAGUE_MAP.get(int(league_id), f"League #{league_id}")
-    except (ValueError, TypeError):
-        return "Global League"
+    if not league_id: return "Global League"
+    try: return LEAGUE_MAP.get(int(league_id), f"League #{league_id}")
+    except: return "Global League"
 
 def init_db():
     conn = sqlite3.connect(DB_NAME)
@@ -181,19 +214,233 @@ def research_match(home, away):
         if MIN_ODDS <= estimated_odds <= MAX_ODDS:
             if prob > best_prob:
                 best_prob, best_market, best_odds = prob, market_name, estimated_odds
-
     if not best_market:
         best_market = max(m, key=m.get)
         best_prob = m[best_market]
         best_odds = round((1 / best_prob) * 0.95, 2)
-
     return best_market, best_prob, best_odds
 
 # ==========================================
-# 5. DATA FETCHING
+# 5. SPORTYBET: FETCH FIXTURES & BUILD LOOKUP
+# ==========================================
+def fetch_sportybet_events(max_pages=10):
+    """Paginate SportyBet's upcoming events endpoint to get all available markets."""
+    print("Fetching SportyBet fixtures...")
+    all_events = []
+    url = f"https://www.sportybet.com/api/{SPORTYBET_REGION}/factsCenter/pcUpcomingEvents"
+    
+    for page in range(1, max_pages + 1):
+        params = {
+            "sportId": "sr:sport:1",       # Football
+            "marketId": "1,10,18,29",      # 1X2, Double Chance, Over/Under, BTTS
+            "pageSize": 100,
+            "pageNum": page,
+            "option": 1
+        }
+        try:
+            res = requests.get(url, headers=SPORTYBET_HEADERS, params=params, timeout=20)
+            if res.status_code != 200:
+                print(f"SportyBet page {page} HTTP {res.status_code}")
+                break
+            data = res.json()
+            if data.get("bizCode") != 10000:
+                print(f"SportyBet error: {data.get('message')}")
+                break
+            events = data.get("data", {}).get("events", []) or data.get("data", {}).get("tournaments", [])
+            
+            # The response structure can vary. Try both formats.
+            if not events:
+                # Some versions return tournaments -> events
+                tournaments = data.get("data", {}).get("tournaments", [])
+                for t in tournaments:
+                    events.extend(t.get("events", []))
+            
+            if not events:
+                break
+            all_events.extend(events)
+            print(f"  Page {page}: got {len(events)} events (total {len(all_events)})")
+            if len(events) < 100:
+                break
+        except Exception as e:
+            print(f"SportyBet fetch error: {e}")
+            break
+    
+    print(f"Total SportyBet events: {len(all_events)}")
+    return all_events
+
+def build_sportybet_lookup(events):
+    """Build (home_norm, away_norm) -> {eventId, markets} dictionary."""
+    lookup = {}
+    for ev in events:
+        home = normalize_team(ev.get("homeTeamName") or ev.get("homeTeam", {}).get("name", ""))
+        away = normalize_team(ev.get("awayTeamName") or ev.get("awayTeam", {}).get("name", ""))
+        if not home or not away: continue
+        
+        event_id = ev.get("eventId") or ev.get("id")
+        if not event_id: continue
+        
+        # Extract markets
+        markets = {}
+        for mkt in ev.get("markets", []):
+            market_id = str(mkt.get("id"))
+            for outcome in mkt.get("outcomes", []):
+                specifier = outcome.get("specifier", "")
+                outcome_id = str(outcome.get("id"))
+                key = (market_id, specifier, outcome_id)
+                markets[key] = {
+                    "odds": outcome.get("odds"),
+                    "desc": outcome.get("desc", "")
+                }
+        
+        lookup[(home, away)] = {
+            "eventId": event_id,
+            "home_name": ev.get("homeTeamName") or ev.get("homeTeam", {}).get("name"),
+            "away_name": ev.get("awayTeamName") or ev.get("awayTeam", {}).get("name"),
+            "markets": markets
+        }
+    print(f"Built lookup for {len(lookup)} SportyBet events.")
+    return lookup
+
+# ==========================================
+# 6. SPORTYBET: MAP OUR MARKET -> THEIR IDs
+# ==========================================
+def map_market_to_sportybet(market_name):
+    """
+    Converts our internal market name to SportyBet's (marketId, outcomeId, specifier).
+    Returns None if no mapping exists.
+    """
+    mapping = {
+        # 1X2 (marketId=1, outcomes: 1=Home, 2=Draw, 3=Away)
+        "Home Win":           ("1", "1", ""),
+        "Draw":               ("1", "2", ""),
+        "Away Win":           ("1", "3", ""),
+        
+        # Double Chance (marketId=10, outcomes: 1=1X, 2=12, 3=X2)
+        "1X (Home or Draw)":  ("10", "1", ""),
+        "12 (Home or Away)":  ("10", "2", ""),
+        "X2 (Draw or Away)":  ("10", "3", ""),
+        
+        # Over/Under (marketId=18, outcomes: 12=Over, 13=Under, specifier=total=X.5)
+        "Over 1.5":           ("18", "12", "total=1.5"),
+        "Under 1.5":          ("18", "13", "total=1.5"),
+        "Over 2.5":           ("18", "12", "total=2.5"),
+        "Under 2.5":          ("18", "13", "total=2.5"),
+        "Over 3.5":           ("18", "12", "total=3.5"),
+        "Under 3.5":          ("18", "13", "total=3.5"),
+        
+        # BTTS (marketId=29, outcomes: 12=Yes, 13=No)
+        "GG (Yes)":           ("29", "12", ""),
+        "NG (No)":            ("29", "13", ""),
+    }
+    return mapping.get(market_name)
+
+# ==========================================
+# 7. SPORTYBET: CREATE BOOKING CODE
+# ==========================================
+def create_sportybet_booking_code(selections):
+    """POST to SportyBet share endpoint. Returns dict with success/code/url."""
+    if not selections:
+        return {"success": False, "error": "No selections"}
+    
+    url = f"https://www.sportybet.com/api/{SPORTYBET_REGION}/orders/share"
+    payload = {"selections": selections}
+    
+    print(f"Requesting SportyBet booking code for {len(selections)} selections...")
+    try:
+        res = requests.post(url, headers=SPORTYBET_HEADERS, json=payload, timeout=15)
+        data = res.json()
+        
+        if data.get("bizCode") == 10000:
+            bd = data.get("data", {})
+            code = bd.get("shareCode")
+            share_url = bd.get("shareURL")
+            print(f"✅ Booking code: {code}")
+            return {"success": True, "shareCode": code, "shareURL": share_url}
+        else:
+            msg = data.get("message", "Unknown error")
+            print(f"❌ SportyBet error: {msg}")
+            return {"success": False, "error": msg}
+    except Exception as e:
+        print(f"❌ SportyBet request failed: {e}")
+        return {"success": False, "error": str(e)}
+
+def build_sportybet_code_for_ticket(top_picks, sb_lookup):
+    """Try to build a booking code for our ticket. Returns (code, url) or (None, None)."""
+    selections = []
+    unmatched = []
+    
+    for pick in top_picks:
+        home_norm = normalize_team(pick["home_team"])
+        away_norm = normalize_team(pick["away_team"])
+        
+        # Try exact match first
+        sb_event = sb_lookup.get((home_norm, away_norm))
+        
+        # Fuzzy fallback: find closest event
+        if not sb_event:
+            all_keys = list(sb_lookup.keys())
+            match = get_close_matches(f"{home_norm} {away_norm}", 
+                                      [f"{k[0]} {k[1]}" for k in all_keys], 
+                                      n=1, cutoff=0.7)
+            if match:
+                for k in all_keys:
+                    if f"{k[0]} {k[1]}" == match[0]:
+                        sb_event = sb_lookup[k]
+                        break
+        
+        if not sb_event:
+            unmatched.append(pick["match"])
+            continue
+        
+        mapping = map_market_to_sportybet(pick["market"])
+        if not mapping:
+            unmatched.append(f"{pick['match']} ({pick['market']})")
+            continue
+        
+        market_id, outcome_id, specifier = mapping
+        
+        # Verify the market exists in SportyBet's data for this event
+        found = False
+        for key, val in sb_event["markets"].items():
+            if key[0] == market_id and key[2] == outcome_id:
+                if not specifier or key[1] == specifier:
+                    found = True
+                    break
+        
+        if not found:
+            print(f"  ⚠️ Market not found on SportyBet for {pick['match']} ({pick['market']})")
+            unmatched.append(f"{pick['match']} ({pick['market']})")
+            continue
+        
+        sel = {
+            "eventId": sb_event["eventId"],
+            "marketId": market_id,
+            "outcomeId": outcome_id,
+        }
+        if specifier:
+            sel["specifier"] = specifier
+        
+        selections.append(sel)
+        print(f"  ✓ Mapped: {pick['match']} ({pick['market']})")
+    
+    if unmatched:
+        print(f"⚠️ Unmatched picks: {unmatched}")
+    
+    if not selections:
+        return None, None
+    
+    print(f"Building code from {len(selections)}/{len(top_picks)} mapped picks...")
+    result = create_sportybet_booking_code(selections)
+    
+    if result["success"]:
+        return result["shareCode"], result["shareURL"]
+    return None, None
+
+# ==========================================
+# 8. BSD + TSDB DATA FETCHING
 # ==========================================
 def fetch_bsd_fixtures(date_from, date_to):
-    print(f"Fetching fixtures via BSD ({date_from} → {date_to})...")
+    print(f"Fetching BSD fixtures ({date_from} → {date_to})...")
     url = "https://sports.bzzoiro.com/api/v2/events/"
     params = {"date_from": date_from, "date_to": date_to}
     try:
@@ -202,32 +449,21 @@ def fetch_bsd_fixtures(date_from, date_to):
             data = res.json().get("results", [])
             print(f"BSD returned {len(data)} events.")
             return data
-        print(f"BSD Status: {res.status_code}")
     except Exception as e:
         print(f"BSD Error: {e}")
     return []
 
-def fetch_tsdb_fixtures(date_str):
-    url = f"{TSDB_BASE}/eventsday.php?d={date_str}&s=Soccer"
-    try:
-        res = requests.get(url, timeout=15)
-        if res.status_code == 200:
-            return res.json().get("events") or []
-    except Exception:
-        pass
-    return []
-
 # ==========================================
-# 6. RESULT CHECKER
+# 9. RESULT CHECKER
 # ==========================================
 def check_past_results():
-    print("Checking pending bets for results...")
+    print("Checking pending bets...")
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     cursor.execute("SELECT DISTINCT ticket_id FROM pending_bets WHERE status = 'PENDING'")
     ticket_ids = [row[0] for row in cursor.fetchall()]
     if not ticket_ids:
-        print("No pending tickets found.")
+        print("No pending tickets.")
         conn.close()
         return
 
@@ -246,12 +482,6 @@ def check_past_results():
     except Exception as e:
         print(f"Result fetch error: {e}")
 
-    if not finished_events:
-        for i in range(1, 4):
-            d = (now - timedelta(days=i)).strftime('%Y-%m-%d')
-            for ev in fetch_tsdb_fixtures(d):
-                finished_events[str(ev.get("idEvent"))] = ev
-
     for t_id in ticket_ids:
         cursor.execute("SELECT bet_id, event_id, home_team, away_team, market FROM pending_bets WHERE ticket_id = ?", (t_id,))
         legs = cursor.fetchall()
@@ -262,191 +492,15 @@ def check_past_results():
             bet_id, ev_id, h_team, a_team, market = leg
             ev = finished_events.get(str(ev_id))
             if not ev: continue
-            hg = ev.get("home_score", ev.get("intHomeScore"))
-            ag = ev.get("away_score", ev.get("intAwayScore"))
+            hg = ev.get("home_score")
+            ag = ev.get("away_score")
             if hg is None or ag is None: continue
             try: hg, ag = int(hg), int(ag)
-            except (ValueError, TypeError): continue
+            except: continue
 
             total = hg + ag
             won = False
             if market == "Home Win" and hg > ag: won = True
             elif market == "Away Win" and ag > hg: won = True
             elif market == "Draw" and hg == ag: won = True
-            elif market == "1X (Home or Draw)" and hg >= ag: won = True
-            elif market == "X2 (Draw or Away)" and ag >= hg: won = True
-            elif market == "12 (Home or Away)" and hg != ag: won = True
-            elif market == "Over 1.5" and total > 1.5: won = True
-            elif market == "Under 1.5" and total < 1.5: won = True
-            elif market == "Over 2.5" and total > 2.5: won = True
-            elif market == "Under 2.5" and total < 2.5: won = True
-            elif market == "Over 3.5" and total > 3.5: won = True
-            elif market == "Under 3.5" and total < 3.5: won = True
-            elif market == "GG (Yes)" and hg > 0 and ag > 0: won = True
-            elif market == "NG (No)" and (hg == 0 or ag == 0): won = True
-
-            status = "WON" if won else "LOST"
-            cursor.execute("UPDATE pending_bets SET status = ? WHERE bet_id = ?", (status, bet_id))
-            legs_processed += 1
-            if won:
-                legs_won += 1
-                results_text += f"✅ {h_team} {hg}-{ag} {a_team} ({market})\n"
-            else:
-                results_text += f"❌ {h_team} {hg}-{ag} {a_team} ({market})\n"
-
-        if legs_processed == len(legs) and legs_processed > 0:
-            header = "🏆 *PARLAY WON!* 🏆" if legs_won == len(legs) else "❌ *PARLAY LOST* ❌"
-            msg = f"{header}\n🎟️ Ticket: `{t_id}`\n📊 Legs Won: *{legs_won}/{len(legs)}*\n"
-            msg += "➖➖➖➖➖➖➖➖➖➖\n" + results_text
-            send_telegram_message(msg)
-            print(f"Sent results for ticket {t_id}")
-
-    conn.commit()
-    conn.close()
-
-# ==========================================
-# 7. TICKET GENERATOR (ROBUST 10-LEG BUILDER)
-# ==========================================
-def generate_tipster_ticket():
-    print(f"Building {TICKET_SIZE}-leg ticket...")
-    now = datetime.now(timezone.utc)
-    date_from = now.strftime('%Y-%m-%d')
-    date_to = (now + timedelta(days=DAYS_AHEAD)).strftime('%Y-%m-%d')
-
-    fixtures_raw = fetch_bsd_fixtures(date_from, date_to)
-
-    fixtures = []
-    for ev in fixtures_raw:
-        fixtures.append({
-            "event_id": str(ev.get("id")),
-            "home_team": ev.get("home_team"),
-            "away_team": ev.get("away_team"),
-            "event_date": ev.get("event_date") or ev.get("date"),
-            "league": get_league_name(ev.get("league_id"))
-        })
-
-    if not fixtures:
-        print("BSD returned no fixtures. Trying TheSportsDB...")
-        for i in range(0, DAYS_AHEAD):
-            d = (now + timedelta(days=i)).strftime('%Y-%m-%d')
-            for ev in fetch_tsdb_fixtures(d):
-                fixtures.append({
-                    "event_id": str(ev.get("idEvent")),
-                    "home_team": ev.get("strHomeTeam"),
-                    "away_team": ev.get("strAwayTeam"),
-                    "event_date": ev.get("dateEvent"),
-                    "league": ev.get("strLeague") or "Global League"
-                })
-            time.sleep(1)
-
-    if not fixtures:
-        print("No fixtures found.")
-        return
-
-    # Research every match
-    all_researched_picks = []
-    for fix in fixtures:
-        home, away = fix.get("home_team"), fix.get("away_team")
-        if not home or not away: continue
-        market, prob, odds = research_match(home, away)
-        all_researched_picks.append({
-            "event_id": fix.get("event_id"),
-            "league": fix.get("league"),
-            "match": f"{home} vs {away}",
-            "home_team": home,
-            "away_team": away,
-            "market": market,
-            "prob": prob,
-            "odds": odds,
-            "date": fix.get("event_date")
-        })
-
-    if not all_researched_picks:
-        print("No qualifying picks found.")
-        return
-
-    all_researched_picks.sort(key=lambda x: x["prob"], reverse=True)
-    print(f"Total qualified picks: {len(all_researched_picks)}")
-
-    # ====== TWO-PASS TICKET BUILDER ======
-    top_picks = []
-    used_teams = set()
-
-    # PASS 1: First 4 legs with UNIQUE markets
-    used_markets = set()
-    for pick in all_researched_picks:
-        if len(top_picks) >= 4: break
-        if pick["home_team"] in used_teams or pick["away_team"] in used_teams: continue
-        if pick["market"] in used_markets: continue
-        top_picks.append(pick)
-        used_markets.add(pick["market"])
-        used_teams.add(pick["home_team"])
-        used_teams.add(pick["away_team"])
-
-    # PASS 2: Fill the rest with best remaining (allow market repeat, no team repeat)
-    for pick in all_researched_picks:
-        if len(top_picks) >= TICKET_SIZE: break
-        if pick in top_picks: continue
-        if pick["home_team"] in used_teams or pick["away_team"] in used_teams: continue
-        top_picks.append(pick)
-        used_teams.add(pick["home_team"])
-        used_teams.add(pick["away_team"])
-
-    if len(top_picks) < TICKET_SIZE:
-        print(f"⚠️ Only {len(top_picks)} legs available after filtering. Sending partial ticket.")
-
-    if not top_picks:
-        print("Could not build any ticket.")
-        return
-
-    ticket_id = f"TK-{int(time.time())}"
-
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    for pick in top_picks:
-        cursor.execute('''
-            INSERT INTO pending_bets (ticket_id, event_id, home_team, away_team, market)
-            VALUES (?, ?, ?, ?, ?)
-        ''', (ticket_id, pick['event_id'], pick['home_team'], pick['away_team'], pick['market']))
-    conn.commit()
-    conn.close()
-
-    joint_prob = math.prod([bet['prob'] for bet in top_picks])
-    joint_odds = math.prod([bet['odds'] for bet in top_picks])
-
-    msg = f"🔥 *{len(top_picks)}-LEG GLOBAL PARLAY* 🔥\n"
-    msg += f"🎟️ ID: `{ticket_id}`\n"
-    msg += f"💰 *Estimated Odds: ~{joint_odds:.2f}*\n"
-    msg += f"📊 Joint Probability: *{joint_prob*100:.2f}%*\n"
-    msg += "➖➖➖➖➖➖➖➖➖➖\n\n"
-
-    for i, bet in enumerate(top_picks, 1):
-        msg += f"{i}️⃣ *{bet['match']}*\n"
-        msg += f"📅 _{format_date(bet['date'])}_\n"
-        msg += f"🏆 _{bet['league']}_\n"
-        msg += f"🎯 *{bet['market']}* @ ~{bet['odds']:.2f}\n"
-        msg += f"📊 Confidence: *{bet['prob']*100:.1f}%*\n\n"
-
-    msg += "➖➖➖➖➖➖➖➖➖➖\n"
-    msg += "👉 _Bet responsibly. Join our VIP for premium single bets._"
-
-    send_telegram_message(msg)
-    print(f"Ticket {ticket_id} sent with {len(top_picks)} legs.")
-
-# ==========================================
-# 8. MAIN LOOP
-# ==========================================
-if __name__ == "__main__":
-    print("Booting Global Football Bot...")
-    init_db()
-    load_league_map()
-
-    while True:
-        try:
-            check_past_results()
-            generate_tipster_ticket()
-        except Exception as e:
-            print(f"Main loop error: {e}")
-
-        print("Cycle complete. Sleeping for 12 hours...")
-        time.sleep(43200)
+            elif market == "1X (Home or D
