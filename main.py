@@ -276,12 +276,13 @@ def research_match(home, away):
     return best_market, best_prob, best_odds
 
 # ==========================================
-# 5. SPORTYBET FIXTURES LOOKUP
+# 5. SPORTYBET FIXTURES LOOKUP (FIXED)
 # ==========================================
 def fetch_sportybet_events(max_pages=8):
     print("Fetching SportyBet fixtures...")
     all_events = []
     url = f"https://www.sportybet.com/api/{SPORTYBET_REGION}/factsCenter/pcUpcomingEvents"
+    timestamp = int(time.time() * 1000)
 
     for page in range(1, max_pages + 1):
         params = {
@@ -290,25 +291,33 @@ def fetch_sportybet_events(max_pages=8):
             "pageSize": 100,
             "pageNum": page,
             "option": 1,
-            "timeline": 168,        # 7 days ahead - CRITICAL FIX
+            "timeline": 168,
             "todayGames": "false",
+            "productId": 3,
+            "_t": timestamp,
         }
         try:
             res = requests.get(url, headers=SPORTYBET_HEADERS, params=params, timeout=20)
             if res.status_code != 200:
                 print(f"SportyBet page {page} HTTP {res.status_code}")
+                print(f"Response body: {res.text[:500]}")
                 break
+
             data = res.json()
             if data.get("bizCode") != 10000:
-                print(f"SportyBet error: {data.get('message')}")
+                print(f"SportyBet error: {data.get('message', 'Unknown error')}")
                 break
+
             events = data.get("data", {}).get("events", [])
             if not events:
                 tournaments = data.get("data", {}).get("tournaments", [])
                 for t in tournaments:
                     events.extend(t.get("events", []))
+
             if not events:
+                print(f"Page {page}: No events found.")
                 break
+
             all_events.extend(events)
             print(f"  Page {page}: {len(events)} events (total {len(all_events)})")
             if len(events) < 100:
@@ -394,14 +403,14 @@ def create_sportybet_booking_code(selections):
             bd = data.get("data", {})
             code = bd.get("shareCode")
             share_url = bd.get("shareURL")
-            print(f"✅ Booking code: {code}")
+            print(f"Booking code: {code}")
             return {"success": True, "shareCode": code, "shareURL": share_url}
         else:
             msg = data.get("message", "Unknown error")
-            print(f"❌ SportyBet error: {msg}")
+            print(f"SportyBet error: {msg}")
             return {"success": False, "error": msg}
     except Exception as e:
-        print(f"❌ SportyBet request failed: {e}")
+        print(f"SportyBet request failed: {e}")
         return {"success": False, "error": str(e)}
 
 
@@ -447,7 +456,7 @@ def build_sportybet_code_for_ticket(top_picks, sb_lookup):
                     break
 
         if not found:
-            print(f"  ⚠️ Market not found on SportyBet for {pick['match']} ({pick['market']})")
+            print(f"  Market not found on SportyBet for {pick['match']} ({pick['market']})")
             unmatched.append(f"{pick['match']} ({pick['market']})")
             continue
 
@@ -460,10 +469,10 @@ def build_sportybet_code_for_ticket(top_picks, sb_lookup):
             sel["specifier"] = specifier
 
         selections.append(sel)
-        print(f"  ✓ Mapped: {pick['match']} ({pick['market']})")
+        print(f"  Mapped: {pick['match']} ({pick['market']})")
 
     if unmatched:
-        print(f"⚠️ Unmatched picks: {unmatched}")
+        print(f"Unmatched picks: {unmatched}")
 
     if not selections:
         return None, None
@@ -478,7 +487,7 @@ def build_sportybet_code_for_ticket(top_picks, sb_lookup):
 # 8. BSD FIXTURES
 # ==========================================
 def fetch_bsd_fixtures(date_from, date_to):
-    print(f"Fetching BSD fixtures ({date_from} → {date_to})...")
+    print(f"Fetching BSD fixtures ({date_from} to {date_to})...")
     url = "https://sports.bzzoiro.com/api/v2/events/"
     params = {"date_from": date_from, "date_to": date_to}
     try:
@@ -580,14 +589,14 @@ def check_past_results():
             legs_processed += 1
             if won:
                 legs_won += 1
-                results_text += f"✅ {h_team} {hg}-{ag} {a_team} ({market})\n"
+                results_text += f"WIN {h_team} {hg}-{ag} {a_team} ({market})\n"
             else:
-                results_text += f"❌ {h_team} {hg}-{ag} {a_team} ({market})\n"
+                results_text += f"LOST {h_team} {hg}-{ag} {a_team} ({market})\n"
 
         if legs_processed == len(legs) and legs_processed > 0:
-            header = "🏆 *PARLAY WON!* 🏆" if legs_won == len(legs) else "❌ *PARLAY LOST* ❌"
-            msg = f"{header}\n🎟️ Ticket: `{t_id}`\n📊 Legs: *{legs_won}/{len(legs)}*\n"
-            msg += "➖➖➖➖➖➖➖➖➖➖\n" + results_text
+            header = "PARLAY WON!" if legs_won == len(legs) else "PARLAY LOST"
+            msg = f"*{header}*\nTicket: `{t_id}`\nLegs: *{legs_won}/{len(legs)}*\n"
+            msg += "---------------------\n" + results_text
             send_telegram_message(msg)
             print(f"Sent results for {t_id}")
 
@@ -683,7 +692,7 @@ def generate_tipster_ticket():
             sb_lookup = build_sportybet_lookup(sb_events)
             booking_code, booking_url = build_sportybet_code_for_ticket(top_picks, sb_lookup)
         else:
-            print("⚠️ SportyBet returned no events. Skipping booking code.")
+            print("SportyBet returned no events. Skipping booking code.")
 
     ticket_id = f"TK-{int(time.time())}"
     conn = sqlite3.connect(DB_NAME)
@@ -699,25 +708,25 @@ def generate_tipster_ticket():
     joint_prob = math.prod([bet["prob"] for bet in top_picks])
     joint_odds = math.prod([bet["odds"] for bet in top_picks])
 
-    msg = f"🔥 *{len(top_picks)}-LEG GLOBAL PARLAY* 🔥\n"
-    msg += f"🎟️ ID: `{ticket_id}`\n"
-    msg += f"💰 *Estimated Odds: ~{joint_odds:.2f}*\n"
-    msg += f"📊 Joint Probability: *{joint_prob * 100:.2f}%*\n"
+    msg = f"*{len(top_picks)}-LEG GLOBAL PARLAY*\n"
+    msg += f"Ticket ID: `{ticket_id}`\n"
+    msg += f"Estimated Odds: *~{joint_odds:.2f}*\n"
+    msg += f"Joint Probability: *{joint_prob * 100:.2f}%*\n"
     if booking_code:
-        msg += f"\n🎫 *SportyBet Booking Code: `{booking_code}`*\n"
+        msg += f"\n*SportyBet Booking Code: `{booking_code}`*\n"
         if booking_url:
-            msg += f"🔗 [Load on SportyBet]({booking_url})\n"
-    msg += "➖➖➖➖➖➖➖➖➖➖\n\n"
+            msg += f"[Load on SportyBet]({booking_url})\n"
+    msg += "---------------------\n\n"
 
     for i, bet in enumerate(top_picks, 1):
-        msg += f"{i}️⃣ *{bet['match']}*\n"
-        msg += f"📅 _{format_date(bet['date'])}_\n"
-        msg += f"🏆 _{bet['league']}_\n"
-        msg += f"🎯 *{bet['market']}* @ ~{bet['odds']:.2f}\n"
-        msg += f"📊 Confidence: *{bet['prob'] * 100:.1f}%*\n\n"
+        msg += f"{i}. *{bet['match']}*\n"
+        msg += f"Date: _{format_date(bet['date'])}_\n"
+        msg += f"League: _{bet['league']}_\n"
+        msg += f"Market: *{bet['market']}* @ ~{bet['odds']:.2f}\n"
+        msg += f"Confidence: *{bet['prob'] * 100:.1f}%*\n\n"
 
-    msg += "➖➖➖➖➖➖➖➖➖➖\n"
-    msg += "👉 _Bet responsibly. Join our VIP for premium single bets._"
+    msg += "---------------------\n"
+    msg += "_Bet responsibly. Join our VIP for premium single bets._"
 
     send_telegram_message(msg)
     print(f"Ticket {ticket_id} sent ({len(top_picks)} legs, code: {booking_code})")
