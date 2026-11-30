@@ -42,12 +42,23 @@ def send_telegram_message(text):
 def init_db():
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
+
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS matches (
             fixture_id TEXT PRIMARY KEY, date TEXT, home_team TEXT,
             away_team TEXT, home_goals INTEGER, away_goals INTEGER
         )
     ''')
+
+    # Schema migration check
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='pending_bets'")
+    if cursor.fetchone():
+        cursor.execute("PRAGMA table_info(pending_bets)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if 'event_id' not in columns:
+            print("Old pending_bets schema detected. Recreating table...")
+            cursor.execute('DROP TABLE pending_bets')
+
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS pending_bets (
             bet_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,7 +83,6 @@ def get_team_strength(team_name):
     ''', (team_name, team_name, team_name, team_name))
     row = cursor.fetchone()
 
-    # Fuzzy fallback if exact match fails
     if row[2] == 0:
         cursor.execute("SELECT DISTINCT home_team FROM matches UNION SELECT DISTINCT away_team FROM matches")
         all_teams = [r[0] for r in cursor.fetchall() if r[0]]
@@ -90,7 +100,7 @@ def get_team_strength(team_name):
     return (1.3, 1.3) if row[2] == 0 else (row[0] / row[2], row[1] / row[2])
 
 # ==========================================
-# 4. DEEP RESEARCH ENGINE (14 MARKETS)
+# 4. DEEP RESEARCH ENGINE
 # ==========================================
 def research_match(home, away):
     h_scored, h_conceded = get_team_strength(home)
@@ -117,7 +127,6 @@ def research_match(home, away):
             if h >= a: m["1X (Home or Draw)"] += p
             if a >= h: m["X2 (Draw or Away)"] += p
             if h != a: m["12 (Home or Away)"] += p
-
             total_goals = h + a
             if total_goals > 1.5: m["Over 1.5"] += p
             else: m["Under 1.5"] += p
@@ -125,11 +134,9 @@ def research_match(home, away):
             else: m["Under 2.5"] += p
             if total_goals > 3.5: m["Over 3.5"] += p
             else: m["Under 3.5"] += p
-
             if h > 0 and a > 0: m["GG (Yes)"] += p
             else: m["NG (No)"] += p
 
-    # Sweet spot: odds between 1.40 and 2.20
     best_market, best_prob, best_odds = None, 0, 0
     for market_name, prob in m.items():
         estimated_odds = round((1 / prob) * 0.95, 2) if prob > 0 else 99.0
@@ -145,7 +152,7 @@ def research_match(home, away):
     return best_market, best_prob, best_odds
 
 # ==========================================
-# 5. DATA FETCHING (BSD + TheSportsDB FALLBACK)
+# 5. DATA FETCHING
 # ==========================================
 def fetch_bsd_fixtures(date_from, date_to):
     print("Fetching fixtures via BSD...")
@@ -179,7 +186,7 @@ def fetch_tsdb_fixtures(date_str):
     return []
 
 # ==========================================
-# 6. CHECK PAST RESULTS (SETTLEMENT ENGINE)
+# 6. RESULT CHECKER
 # ==========================================
 def check_past_results():
     print("Checking pending bets for results...")
@@ -193,7 +200,6 @@ def check_past_results():
         conn.close()
         return
 
-    # Fetch finished matches from last 3 days via BSD
     now = datetime.now(timezone.utc)
     date_from = (now - timedelta(days=3)).strftime('%Y-%m-%d')
     date_to = now.strftime('%Y-%m-%d')
@@ -209,7 +215,6 @@ def check_past_results():
     except Exception as e:
         print(f"Result fetch error: {e}")
 
-    # Fallback for TheSportsDB event results
     if not finished_events:
         print("BSD returned no results, trying TheSportsDB...")
         for i in range(1, 4):
@@ -228,17 +233,11 @@ def check_past_results():
         for leg in legs:
             bet_id, ev_id, h_team, a_team, market = leg
             ev = finished_events.get(str(ev_id))
+            if not ev: continue
 
-            if not ev:
-                continue
-
-            # Extract scores (handle both BSD and TSDB formats)
             hg = ev.get("home_goals") if ev.get("home_goals") is not None else ev.get("intHomeScore")
             ag = ev.get("away_goals") if ev.get("away_goals") is not None else ev.get("intAwayScore")
-
-            if hg is None or ag is None:
-                continue
-
+            if hg is None or ag is None: continue
             try:
                 hg, ag = int(hg), int(ag)
             except (ValueError, TypeError):
@@ -246,7 +245,6 @@ def check_past_results():
 
             total = hg + ag
             won = False
-
             if market == "Home Win" and hg > ag: won = True
             elif market == "Away Win" and ag > hg: won = True
             elif market == "Draw" and hg == ag: won = True
@@ -293,10 +291,8 @@ def generate_tipster_ticket():
     date_from = now.strftime('%Y-%m-%d')
     date_to = (now + timedelta(days=2)).strftime('%Y-%m-%d')
 
-    # Try BSD first
     fixtures_raw = fetch_bsd_fixtures(date_from, date_to)
 
-    # Normalize BSD format
     fixtures = []
     for ev in fixtures_raw:
         fixtures.append({
@@ -307,7 +303,6 @@ def generate_tipster_ticket():
             "league": ev.get("league") or ev.get("competition") or "Unknown"
         })
 
-    # Fallback to TheSportsDB if BSD returned nothing
     if not fixtures:
         print("BSD returned no fixtures. Falling back to TheSportsDB...")
         for i in range(0, 3):
@@ -329,9 +324,7 @@ def generate_tipster_ticket():
     all_researched_picks = []
     for fix in fixtures:
         home, away = fix.get("home_team"), fix.get("away_team")
-        if not home or not away:
-            continue
-
+        if not home or not away: continue
         market, prob, odds = research_match(home, away)
         all_researched_picks.append({
             "event_id": fix.get("event_id"),
@@ -349,13 +342,11 @@ def generate_tipster_ticket():
         print("No qualifying picks found.")
         return
 
-    # Sort by probability and take top 5
     all_researched_picks.sort(key=lambda x: x["prob"], reverse=True)
     top_picks = all_researched_picks[:5]
 
     ticket_id = f"TK-{int(time.time())}"
 
-    # Save to database
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     for pick in top_picks:
