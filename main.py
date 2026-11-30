@@ -17,13 +17,12 @@ DB_NAME = "football_data.db"
 BSD_HEADERS = {"Authorization": f"Token {BSD_API_KEY}"}
 TSDB_BASE = "https://www.thesportsdb.com/api/v1/json/123"
 
-# Odds range for "best chance of winning" strategy
-# 1.25 = ~75% probability, 2.00 = ~50% probability
-MIN_ODDS = 1.25
-MAX_ODDS = 2.00
-TICKET_SIZE = 10  # Number of legs
+# Wider ranges = more picks available
+MIN_ODDS = 1.18      # ~80% probability (very safe)
+MAX_ODDS = 2.50      # ~40% probability (good value)
+TICKET_SIZE = 10
+DAYS_AHEAD = 7       # Scan 7 days to get enough fixtures
 
-# League name cache (populated once at startup)
 LEAGUE_MAP = {}
 
 # ==========================================
@@ -44,26 +43,39 @@ def send_telegram_message(text):
         except Exception as e:
             print(f"Telegram Error: {e}")
 
+def format_date(date_val):
+    """Turn BSD ISO date into a clean display string."""
+    if not date_val: return "TBD"
+    try:
+        dt = datetime.fromisoformat(str(date_val).replace('Z', '+00:00'))
+        return dt.strftime('%a, %d %b %H:%M UTC')
+    except Exception:
+        return str(date_val)[:16]
+
 def load_league_map():
-    """Fetches all leagues once and caches their names."""
+    """Loads league names, paginating to get as many as possible."""
     global LEAGUE_MAP
     print("Loading league names from BSD...")
-    url = "https://sports.bzzoiro.com/api/v2/leagues/"
-    try:
-        res = requests.get(url, headers=BSD_HEADERS, timeout=20)
-        if res.status_code == 200:
+    for offset in range(0, 1000, 100):
+        url = "https://sports.bzzoiro.com/api/v2/leagues/"
+        params = {"limit": 100, "offset": offset}
+        try:
+            res = requests.get(url, headers=BSD_HEADERS, params=params, timeout=20)
+            if res.status_code != 200:
+                break
             data = res.json()
             leagues = data.get("results", []) if isinstance(data, dict) else data
+            if not leagues:
+                break
             for lg in leagues:
                 lid = lg.get("id")
                 name = lg.get("name") or lg.get("title") or f"League {lid}"
                 if lid:
                     LEAGUE_MAP[int(lid)] = name
-            print(f"Loaded {len(LEAGUE_MAP)} league names.")
-        else:
-            print(f"League map HTTP: {res.status_code}")
-    except Exception as e:
-        print(f"Could not load league map: {e}")
+        except Exception as e:
+            print(f"League map error at offset {offset}: {e}")
+            break
+    print(f"Loaded {len(LEAGUE_MAP)} league names.")
 
 def get_league_name(league_id):
     if not league_id:
@@ -87,7 +99,6 @@ def init_db():
         cursor.execute("PRAGMA table_info(pending_bets)")
         cols = [row[1] for row in cursor.fetchall()]
         if 'event_id' not in cols:
-            print("Old pending_bets schema detected. Recreating...")
             cursor.execute('DROP TABLE pending_bets')
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS pending_bets (
@@ -101,7 +112,7 @@ def init_db():
     conn.close()
 
 # ==========================================
-# 3. TEAM STRENGTH (FUZZY MATCHING)
+# 3. TEAM STRENGTH
 # ==========================================
 def get_team_strength(team_name):
     conn = sqlite3.connect(DB_NAME)
@@ -128,7 +139,7 @@ def get_team_strength(team_name):
     return (1.3, 1.3) if row[2] == 0 else (row[0] / row[2], row[1] / row[2])
 
 # ==========================================
-# 4. RESEARCH ENGINE (WIDER SAFE ODDS RANGE)
+# 4. RESEARCH ENGINE
 # ==========================================
 def research_match(home, away):
     h_scored, h_conceded = get_team_strength(home)
@@ -164,7 +175,6 @@ def research_match(home, away):
             if h > 0 and a > 0: m["GG (Yes)"] += p
             else: m["NG (No)"] += p
 
-    # Find the highest-probability market within our safe odds range
     best_market, best_prob, best_odds = None, 0, 0
     for market_name, prob in m.items():
         estimated_odds = round((1 / prob) * 0.95, 2) if prob > 0 else 99.0
@@ -172,7 +182,6 @@ def research_match(home, away):
             if prob > best_prob:
                 best_prob, best_market, best_odds = prob, market_name, estimated_odds
 
-    # Fallback: if nothing is in the safe range, pick the safest available (highest prob)
     if not best_market:
         best_market = max(m, key=m.get)
         best_prob = m[best_market]
@@ -184,7 +193,7 @@ def research_match(home, away):
 # 5. DATA FETCHING
 # ==========================================
 def fetch_bsd_fixtures(date_from, date_to):
-    print("Fetching fixtures via BSD...")
+    print(f"Fetching fixtures via BSD ({date_from} → {date_to})...")
     url = "https://sports.bzzoiro.com/api/v2/events/"
     params = {"date_from": date_from, "date_to": date_to}
     try:
@@ -193,10 +202,7 @@ def fetch_bsd_fixtures(date_from, date_to):
             data = res.json().get("results", [])
             print(f"BSD returned {len(data)} events.")
             return data
-        elif res.status_code == 401:
-            print("BSD Auth Error: Check BSD_API_KEY.")
-        else:
-            print(f"BSD Status: {res.status_code}")
+        print(f"BSD Status: {res.status_code}")
     except Exception as e:
         print(f"BSD Error: {e}")
     return []
@@ -259,10 +265,8 @@ def check_past_results():
             hg = ev.get("home_score", ev.get("intHomeScore"))
             ag = ev.get("away_score", ev.get("intAwayScore"))
             if hg is None or ag is None: continue
-            try:
-                hg, ag = int(hg), int(ag)
-            except (ValueError, TypeError):
-                continue
+            try: hg, ag = int(hg), int(ag)
+            except (ValueError, TypeError): continue
 
             total = hg + ag
             won = False
@@ -301,13 +305,13 @@ def check_past_results():
     conn.close()
 
 # ==========================================
-# 7. TICKET GENERATOR (10 LEGS, BEST CHANCE)
+# 7. TICKET GENERATOR (ROBUST 10-LEG BUILDER)
 # ==========================================
 def generate_tipster_ticket():
     print(f"Building {TICKET_SIZE}-leg ticket...")
     now = datetime.now(timezone.utc)
     date_from = now.strftime('%Y-%m-%d')
-    date_to = (now + timedelta(days=3)).strftime('%Y-%m-%d')  # 3-day window for more options
+    date_to = (now + timedelta(days=DAYS_AHEAD)).strftime('%Y-%m-%d')
 
     fixtures_raw = fetch_bsd_fixtures(date_from, date_to)
 
@@ -322,8 +326,8 @@ def generate_tipster_ticket():
         })
 
     if not fixtures:
-        print("BSD returned no fixtures. Falling back to TheSportsDB...")
-        for i in range(0, 3):
+        print("BSD returned no fixtures. Trying TheSportsDB...")
+        for i in range(0, DAYS_AHEAD):
             d = (now + timedelta(days=i)).strftime('%Y-%m-%d')
             for ev in fetch_tsdb_fixtures(d):
                 fixtures.append({
@@ -361,33 +365,38 @@ def generate_tipster_ticket():
         print("No qualifying picks found.")
         return
 
-    # Sort by probability (safest first)
     all_researched_picks.sort(key=lambda x: x["prob"], reverse=True)
+    print(f"Total qualified picks: {len(all_researched_picks)}")
 
-    # Build ticket:
-    # - First 6 picks: enforce market diversity (unique markets)
-    # - Next 4 picks: allow market repeats, but never duplicate teams
+    # ====== TWO-PASS TICKET BUILDER ======
     top_picks = []
-    used_markets = set()
     used_teams = set()
 
+    # PASS 1: First 4 legs with UNIQUE markets
+    used_markets = set()
     for pick in all_researched_picks:
-        if pick["home_team"] in used_teams or pick["away_team"] in used_teams:
-            continue
-        if len(top_picks) < 6 and pick["market"] in used_markets:
-            continue
+        if len(top_picks) >= 4: break
+        if pick["home_team"] in used_teams or pick["away_team"] in used_teams: continue
+        if pick["market"] in used_markets: continue
         top_picks.append(pick)
         used_markets.add(pick["market"])
         used_teams.add(pick["home_team"])
         used_teams.add(pick["away_team"])
-        if len(top_picks) == TICKET_SIZE:
-            break
+
+    # PASS 2: Fill the rest with best remaining (allow market repeat, no team repeat)
+    for pick in all_researched_picks:
+        if len(top_picks) >= TICKET_SIZE: break
+        if pick in top_picks: continue
+        if pick["home_team"] in used_teams or pick["away_team"] in used_teams: continue
+        top_picks.append(pick)
+        used_teams.add(pick["home_team"])
+        used_teams.add(pick["away_team"])
 
     if len(top_picks) < TICKET_SIZE:
-        print(f"Only found {len(top_picks)} qualifying picks. Sending partial ticket.")
+        print(f"⚠️ Only {len(top_picks)} legs available after filtering. Sending partial ticket.")
 
     if not top_picks:
-        print("Could not build a ticket.")
+        print("Could not build any ticket.")
         return
 
     ticket_id = f"TK-{int(time.time())}"
@@ -405,7 +414,7 @@ def generate_tipster_ticket():
     joint_prob = math.prod([bet['prob'] for bet in top_picks])
     joint_odds = math.prod([bet['odds'] for bet in top_picks])
 
-    msg = f"🔥 *{TICKET_SIZE}-LEG GLOBAL PARLAY* 🔥\n"
+    msg = f"🔥 *{len(top_picks)}-LEG GLOBAL PARLAY* 🔥\n"
     msg += f"🎟️ ID: `{ticket_id}`\n"
     msg += f"💰 *Estimated Odds: ~{joint_odds:.2f}*\n"
     msg += f"📊 Joint Probability: *{joint_prob*100:.2f}%*\n"
@@ -413,6 +422,7 @@ def generate_tipster_ticket():
 
     for i, bet in enumerate(top_picks, 1):
         msg += f"{i}️⃣ *{bet['match']}*\n"
+        msg += f"📅 _{format_date(bet['date'])}_\n"
         msg += f"🏆 _{bet['league']}_\n"
         msg += f"🎯 *{bet['market']}* @ ~{bet['odds']:.2f}\n"
         msg += f"📊 Confidence: *{bet['prob']*100:.1f}%*\n\n"
@@ -421,7 +431,7 @@ def generate_tipster_ticket():
     msg += "👉 _Bet responsibly. Join our VIP for premium single bets._"
 
     send_telegram_message(msg)
-    print(f"Ticket {ticket_id} sent with {len(top_picks)} legs, {len(used_markets)} unique markets.")
+    print(f"Ticket {ticket_id} sent with {len(top_picks)} legs.")
 
 # ==========================================
 # 8. MAIN LOOP
@@ -429,7 +439,7 @@ def generate_tipster_ticket():
 if __name__ == "__main__":
     print("Booting Global Football Bot...")
     init_db()
-    load_league_map()  # One-time league name cache
+    load_league_map()
 
     while True:
         try:
