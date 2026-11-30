@@ -290,6 +290,8 @@ def fetch_sportybet_events(max_pages=8):
             "pageSize": 100,
             "pageNum": page,
             "option": 1,
+            "timeline": 168,        # 7 days ahead - CRITICAL FIX
+            "todayGames": "false",
         }
         try:
             res = requests.get(url, headers=SPORTYBET_HEADERS, params=params, timeout=20)
