@@ -1,29 +1,22 @@
 """
-Global Football Bot v3 — SportyBet-native picking
+Global Football Bot v3.1 — SportyBet-native picking, curl for ALL SB calls
 Target: 256 MB container, Python 3.14
 
-v3 CHANGES (on top of the SportyBet-curl merge):
-  [ARCH]  Ticket is now built FROM SportyBet's own feed, not BSD. We fetch
-          SportyBet events, compute model probabilities from the DB team
-          stats, then pick the highest-probability markets that ALSO have a
-          real SportyBet price in [MIN_ODDS, MAX_ODDS]. Every leg is
-          guaranteed matchable, so the booking code always succeeds.
-  [FIX]   normalize_team uses NFKD so accents collapse ("União" == "Uniao").
-  [FIX]   _TEAM_STATS_NORM added: second-chance lookup by normalized name,
-          so SportyBet's name spellings find the DB stats. Falls back to
-          fuzzy, then (1.3, 1.3) if nothing hits.
-  [FIX]   SB_MARKET_ID reduced to the 4 markets the model actually picks
-          from (1,18,10,29). Dropped 11/26/36/14 — they were required to be
-          present but never used.
-  [FIX]   fetch_sportybet_events paginates until no new events arrive (dedupes
-          by eventId), up to MAX_SB_PAGES (default 5).
-  [FIX]   Market matching lenient on O/U specifiers — accepts "total=2.5",
-          "total=2.5,xyz", or plain "2.5", without false-matching "total=12.5".
-  [FIX]   check_past_results matches legs by normalized team names, not
-          event_id (ids are now SportyBet-side, won't exist in BSD's list).
-  [FIX]   format_date handles ms timestamps (SportyBet's estimateStartTime).
-  [KEEP]  DIAGNOSE=1 health check with 1h sleep before exit.
-  [KEEP]  run_bot + setup_done guard so transient boot failures retry.
+v3.1 CHANGE (on top of v3):
+  [FIX]  create_sportybet_booking_code now goes through _curl_http instead of
+         requests.Session(). CloudFront returns an empty 202 for POSTs from
+         requests/urllib3 on /orders/share — same block that hit
+         pcUpcomingEvents GET before. curl gets through.
+
+All v3 features unchanged:
+  - Ticket built directly from SportyBet feed (no more BSD-fixture matching)
+  - normalize_team NFKD for accents
+  - _TEAM_STATS_NORM normalized lookup
+  - Lenient O/U specifier matching
+  - 5-page pagination with dedup
+  - check_past_results matches by team names
+  - DIAGNOSE=1 health check
+  - run_bot with setup_done guard
 """
 import os
 import time
@@ -72,7 +65,6 @@ MAX_SB_PAGES   = int(os.environ.get("MAX_SB_PAGES", "5"))
 SB_PAGE_SIZE   = int(os.environ.get("SB_PAGE_SIZE", "100"))
 SLEEP_HOURS    = int(os.environ.get("SLEEP_HOURS", "12"))
 
-# Only the 4 markets the model actually picks from.
 SB_SPORT_ID  = "sr:sport:1"
 SB_MARKET_ID = "1,18,10,29"
 
@@ -82,7 +74,7 @@ _TEAM_STATS_NORM  = {}    # {normalized_name: [scored, conceded, weight]}
 _LEAGUE_HOME      = 1.35
 _LEAGUE_AWAY      = 1.15
 
-SESSION = requests.Session()   # persistent pool (BSD, Telegram, booking)
+SESSION = requests.Session()   # BSD + Telegram only now; SportyBet goes via curl
 
 # ==========================================
 # 2. CORE HELPERS
@@ -114,7 +106,6 @@ def send_telegram_message(text):
 def format_date(date_val):
     if not date_val:
         return "TBD"
-    # SportyBet provides estimateStartTime as ms epoch
     if isinstance(date_val, (int, float)) and date_val > 1_000_000_000_000:
         try:
             return datetime.fromtimestamp(
@@ -132,8 +123,6 @@ def format_date(date_val):
 def normalize_team(name):
     if not name:
         return ""
-    # NFKD decomposes accented chars ("União" → "Unia" + combining tilde).
-    # Stripping combining marks makes "União" and "Uniao" the same string.
     name = unicodedata.normalize("NFKD", name)
     name = "".join(c for c in name if not unicodedata.combining(c))
     name = name.lower().strip()
@@ -249,7 +238,7 @@ def init_db():
 
 
 # ==========================================
-# 4. TEAM STRENGTH (with normalized index)
+# 4. TEAM STRENGTH
 # ==========================================
 def _time_weight(date_str, now, halflife_days):
     if not date_str:
@@ -301,7 +290,6 @@ def preload_team_stats():
     conn.close()
 
     _TEAM_STATS = stats
-    # Build the normalized lookup so SportyBet name spellings find the stats.
     norm = {}
     for team, s in stats.items():
         key = normalize_team(team)
@@ -328,24 +316,20 @@ def preload_team_stats():
 def get_team_strength(team_name):
     if not team_name:
         return (1.3, 1.3)
-    # 1. Exact original-name match
     if team_name in _TEAM_STATS:
         s = _TEAM_STATS[team_name]
         if s[2] > 0:
             return (s[0] / s[2], s[1] / s[2])
-    # 2. Normalized exact match (handles BSD vs SportyBet spellings)
     norm = normalize_team(team_name)
     if norm and norm in _TEAM_STATS_NORM:
         s = _TEAM_STATS_NORM[norm]
         if s[2] > 0:
             return (s[0] / s[2], s[1] / s[2])
-    # 3. Fuzzy on original
     close = get_close_matches(team_name, _TEAM_STATS.keys(), n=1, cutoff=0.6)
     if close:
         s = _TEAM_STATS[close[0]]
         if s[2] > 0:
             return (s[0] / s[2], s[1] / s[2])
-    # 4. Fuzzy on normalized
     if norm:
         close = get_close_matches(norm, _TEAM_STATS_NORM.keys(), n=1, cutoff=0.6)
         if close:
@@ -367,7 +351,6 @@ def _tau(x, y, lh, la, rho):
 
 
 def research_all_markets(home, away):
-    """Return {market_name: probability} for every market the model scores."""
     h_scored, h_conceded = get_team_strength(home)
     a_scored, a_conceded = get_team_strength(away)
 
@@ -419,7 +402,6 @@ def research_all_markets(home, away):
 
 
 def research_match(home, away):
-    """Single best market. Kept for compatibility; ticket uses research_all_markets."""
     m = research_all_markets(home, away)
     best_market, best_prob, best_odds = None, 0, 0
     for name, prob in m.items():
@@ -498,7 +480,6 @@ def _curl_http(method, url, params=None, json_body=None, headers=None, timeout=2
 
 
 def _sb_upcoming_base(page=None):
-    """The exact param set pcUpcomingEvents accepts. Validated against the API."""
     base = {
         "sportId":  SB_SPORT_ID,
         "marketId": SB_MARKET_ID,
@@ -612,13 +593,10 @@ def build_sportybet_lookup(events):
 
 
 def _market_matches(key, mid, oid, spec):
-    """Match a (marketId, specifier, outcomeId) tuple against expected values."""
     if key[0] != mid or key[2] != oid:
         return False
     if not spec:
         return True
-    # O/U specifiers vary across API versions. Accept "total=2.5",
-    # "total=2.5,xyz", or plain "2.5" — but not "total=12.5".
     if spec.startswith("total="):
         target = spec.replace("total=", "")
         return (key[1] == spec
@@ -648,7 +626,7 @@ def map_market_to_sportybet(market_name):
 
 
 # ==========================================
-# 7. SPORTYBET BOOKING CODE
+# 7. SPORTYBET BOOKING CODE — now via curl
 # ==========================================
 def create_sportybet_booking_code(selections):
     if not selections:
@@ -663,30 +641,40 @@ def create_sportybet_booking_code(selections):
 
     url = f"https://www.sportybet.com/api/{SPORTYBET_REGION}/orders/share"
     print(f"Requesting booking code for {len(cleaned)} selections...")
+
+    # Route through curl — CloudFront serves plain requests/urllib3 POSTs
+    # with an empty 202 here, same as pcUpcomingEvents GETs.
+    status, body, err = _curl_http("POST", url,
+                                   json_body={"selections": cleaned},
+                                   headers=_sb_headers(), timeout=25)
+    print(f"  HTTP {status} ({len(body)}b)"
+          + (f" err={err}" if err else ""))
+
+    if status != 200:
+        print(f"  Body: {body[:300]!r}")
+        return {"success": False, "error": f"HTTP {status}"
+                + (f" ({err})" if err else "")}
+
     try:
-        res = SESSION.post(url, headers=_sb_headers(),
-                           json={"selections": cleaned}, timeout=20)
-        print(f"  HTTP {res.status_code}")
-        if res.status_code != 200:
-            print(f"  Body: {res.text[:300]!r}")
-            return {"success": False, "error": f"HTTP {res.status_code}"}
-        data = res.json()
-        if data.get("bizCode") == 10000 or (data.get("data") or {}).get("shareCode"):
-            bd = data.get("data") or {}
-            code = bd.get("shareCode") or data.get("shareCode")
-            link = bd.get("shareURL") or bd.get("shareUrl")
-            print(f"  [✓] Booking code: {code}")
-            return {"success": True, "shareCode": code, "shareURL": link}
-        msg = data.get("message", "Unknown error")
-        print(f"  SportyBet error: {msg}")
-        return {"success": False, "error": msg}
-    except Exception as e:
-        print(f"  Request failed: {e}")
-        return {"success": False, "error": str(e)}
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        print(f"  Non-JSON response: {body[:300]!r}")
+        return {"success": False, "error": "non-JSON response"}
+
+    if data.get("bizCode") == 10000 or (data.get("data") or {}).get("shareCode"):
+        bd = data.get("data") or {}
+        code = bd.get("shareCode") or data.get("shareCode")
+        link = bd.get("shareURL") or bd.get("shareUrl")
+        print(f"  [✓] Booking code: {code}")
+        return {"success": True, "shareCode": code, "shareURL": link}
+
+    msg = data.get("message", "Unknown error")
+    print(f"  SportyBet error: {msg}")
+    return {"success": False, "error": msg}
 
 
 # ==========================================
-# 8. RESULT CHECKER (matches by team names now)
+# 8. RESULT CHECKER (team-name matching)
 # ==========================================
 def check_past_results():
     print("Checking pending bets...")
@@ -703,7 +691,6 @@ def check_past_results():
     date_from = (now - timedelta(days=3)).strftime("%Y-%m-%d")
     date_to   = now.strftime("%Y-%m-%d")
 
-    # Key finished events by normalized team pair so SportyBet names still match.
     finished_by_teams = {}
     try:
         res = SESSION.get("https://sports.bzzoiro.com/api/v2/events/",
@@ -730,7 +717,6 @@ def check_past_results():
             a_n = normalize_team(a_team or "")
             ev = finished_by_teams.get((h_n, a_n))
             if not ev:
-                # fuzzy fallback
                 key = f"{h_n} {a_n}"
                 m = get_close_matches(
                     key,
@@ -791,16 +777,15 @@ def check_past_results():
 
 
 # ==========================================
-# 9. TICKET GENERATOR — picks directly from SportyBet
+# 9. TICKET GENERATOR — from SportyBet feed
 # ==========================================
 def generate_tipster_ticket():
     print(f"Building {TICKET_SIZE}-leg ticket...")
 
     if not ENABLE_SPORTYBET:
-        print("ENABLE_SPORTYBET=false — no picks (this build is SportyBet-native).")
+        print("ENABLE_SPORTYBET=false — no picks.")
         return
 
-    # ---- 1. Fetch SportyBet feed ----
     sb_events = fetch_sportybet_events()
     if not sb_events:
         print("SportyBet returned no events. Skipping ticket.")
@@ -810,7 +795,6 @@ def generate_tipster_ticket():
         print("SportyBet lookup empty. Skipping ticket.")
         return
 
-    # ---- 2. Model every SportyBet event, generate candidates ----
     candidates = []
     for (_, _), sb_ev in sb_lookup.items():
         home = sb_ev.get("home_name") or ""
@@ -873,10 +857,8 @@ def generate_tipster_ticket():
     print(f"Candidates: {len(candidates)}")
     candidates.sort(key=lambda x: x["prob"], reverse=True)
 
-    # ---- 3. Diverse selection (one leg per event, spread markets/teams) ----
     top_picks, used_events, used_teams, used_markets = [], set(), set(), set()
 
-    # First 4: guarantee market diversity
     for pick in candidates:
         if len(top_picks) >= 4:
             break
@@ -891,7 +873,6 @@ def generate_tipster_ticket():
         used_markets.add(pick["market"])
         used_teams.update((pick["home_team"], pick["away_team"]))
 
-    # Fill to TICKET_SIZE: one leg per event, no shared teams
     for pick in candidates:
         if len(top_picks) >= TICKET_SIZE:
             break
@@ -907,7 +888,6 @@ def generate_tipster_ticket():
         print("Could not build ticket.")
         return
 
-    # ---- 4. Booking code ----
     selections = [{
         "eventId":   p["event_id"],
         "marketId":  p["marketId"],
@@ -928,7 +908,6 @@ def generate_tipster_ticket():
     booking_code = r["shareCode"]
     booking_url  = r.get("shareURL")
 
-    # ---- 5. Save + notify ----
     ticket_id = f"TK-{int(time.time())}"
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
@@ -1104,7 +1083,7 @@ def run_bot():
 
 
 if __name__ == "__main__":
-    print("Booting Global Football Bot v3 (SportyBet-native picking)...")
+    print("Booting Global Football Bot v3.1 (SportyBet-native, curl everywhere)...")
     print(f"SportyBet region: {SPORTYBET_REGION} | Booking codes: "
           f"{'ON' if ENABLE_SPORTYBET else 'OFF'}")
 
