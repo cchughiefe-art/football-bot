@@ -13,9 +13,16 @@ MERGE NOTES (vs Global Football Bot v2):
          minimal set returns 200 (diagnostic with the old set was 422 "Invalid").
   [FIX]  SB_PAGE_SIZE default 100 (script 1 confirmed pageSize=100 works;
          v2's "50 cap" comment was stale).
-  [FIX]  DIAGNOSE=1 now tests the real request params, not a stale set.
+  [KEEP] DIAGNOSE=1 is a health check: exercises the SportyBet pipeline
+         (fetch → select → booking code) in isolation and reports the
+         result to Telegram. Does not touch BSD, the model, or the DB.
+         Sleeps 1h before exiting so a forgotten env var can't hot-loop
+         if the supervisor restarts the process.
   [KEEP] Everything else from v2: BSD, Dixon-Coles, time decay, DB,
-         Telegram, booking-code POST, diagnostic.
+         Telegram, booking-code POST, main loop.
+  [NEW]  run_bot(): one-time setup guarded by setup_done so a transient
+         boot failure (DB not writable, network down) retries on the next
+         cycle instead of killing the process.
 """
 import os
 import time
@@ -885,57 +892,138 @@ def generate_tipster_ticket():
 
 
 # ==========================================
-# 11. DIAGNOSTIC (now uses the real param set)
+# 11. DIAGNOSTIC — health check (fetch → select → booking code → Telegram)
 # ==========================================
 def diagnose_sportybet():
     print("=" * 60)
-    print("SPORTYBET DIAGNOSTIC")
+    print("SPORTYBET DIAGNOSTIC — full pipeline health check")
     print("=" * 60)
     print(f"Region:     {SPORTYBET_REGION}")
     print(f"Cookie set: {'YES' if SPORTYBET_COOKIE else 'NO'}")
-    print("Headers:")
-    for k, v in _sb_headers().items():
-        print(f"  {k}: {v[:60] if k == 'Cookie' else v}")
+    print(f"Telegram:   {'configured' if TELEGRAM_TOKEN != 'YOUR_TELEGRAM_TOKEN' and TELEGRAM_CHAT_ID != 'YOUR_CHAT_ID' else 'NOT configured (preview only)'}")
     print()
 
+    # ---- 1. Fetch fixtures ----
     url = f"https://www.sportybet.com/api/{SPORTYBET_REGION}/factsCenter/pcUpcomingEvents"
     params = _sb_upcoming_base(page=1)
     print(f"Params: {params}")
     status, body, err = _curl_http("GET", url, params=params,
                                    headers=_sb_headers(), timeout=20)
-    print(f"GET(curl) response: HTTP {status}, {len(body)} bytes"
+    print(f"GET(curl) → HTTP {status}, {len(body)}b"
           + (f" err={err}" if err else ""))
-    print(f"Body (first 400): {body[:400]}")
-    if status == 200 and body.strip():
-        try:
-            data = json.loads(body)
-            ev = (data.get("data") or {}).get("events") or []
-            if not ev:
-                for t in (data.get("data") or {}).get("tournaments") or []:
-                    ev.extend(t.get("events") or [])
-            print(f"[✓] Parsed {len(ev)} events — FIX CONFIRMED")
-        except Exception as e:
-            print(f"[!] JSON parse failed: {e}")
+    if status != 200 or not body.strip():
+        print(f"Body: {body[:400]!r}")
+        send_telegram_message(
+            f"*DIAGNOSE FAILED*\nfetch returned HTTP {status}\nbody: `{body[:200]}`"
+        )
+        print("=" * 60)
+        return
+
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        print(f"Non-JSON response: {body[:300]!r}")
+        send_telegram_message("*DIAGNOSE FAILED*\nfetch returned non-JSON")
+        print("=" * 60)
+        return
+
+    if data.get("bizCode") != 10000:
+        print(f"bizCode={data.get('bizCode')} msg={data.get('message')}")
+        send_telegram_message(
+            f"*DIAGNOSE FAILED*\nbizCode={data.get('bizCode')} msg=`{data.get('message')}`"
+        )
+        print("=" * 60)
+        return
+
+    data_block = data.get("data") or {}
+    events = data_block.get("events") or []
+    if not events:
+        for t in data_block.get("tournaments") or []:
+            events.extend(t.get("events") or [])
+    print(f"[✓] Parsed {len(events)} events")
+    if not events:
+        send_telegram_message("*DIAGNOSE FAILED*\nfetch parsed 0 events")
+        print("=" * 60)
+        return
+
+    # ---- 2. Build lookup (same function the real loop uses) ----
+    lookup = build_sportybet_lookup(events)
+
+    # ---- 3. Pick Home Win legs from the feed ----
+    legs_n = int(os.environ.get("DIAGNOSE_LEGS", "3"))
+    selections, picked = [], []
+    for (home, away), sb_ev in lookup.items():
+        if len(selections) >= legs_n:
+            break
+        home_win = next(
+            ((key, m) for key, m in sb_ev["markets"].items()
+             if key[0] == "1" and key[2] == "1"),
+            None,
+        )
+        if not home_win:
+            continue
+        key, m = home_win
+        selections.append({
+            "eventId":   sb_ev["eventId"],
+            "marketId":  "1",
+            "specifier": key[1],
+            "outcomeId": "1",
+        })
+        picked.append((sb_ev["home_name"], sb_ev["away_name"], m.get("odds")))
+
+    if not selections:
+        print("No Home Win selections available. Cannot test booking code.")
+        send_telegram_message("*DIAGNOSE FAILED*\nno Home Win selections in feed")
+        print("=" * 60)
+        return
+
+    print(f"\nPicked {len(selections)} Home Win legs:")
+    for h, a, odds in picked:
+        print(f"  {h} vs {a}  @ {odds}")
+
+    # ---- 4. Create booking code (same function the real loop uses) ----
+    print()
+    r = create_sportybet_booking_code(selections)
+
+    # ---- 5. Summary + Telegram ----
+    print()
+    leg_lines = "\n".join(f"  • {h} vs {a} @ {odds}" for h, a, odds in picked)
+    if r.get("success"):
+        code = r["shareCode"]
+        link = r.get("shareURL") or ""
+        print(f"[✓] BOOKING CODE: {code}")
+        if link:
+            print(f"    URL: {link}")
+        msg = "*DIAGNOSE OK — SportyBet pipeline working*\n"
+        msg += f"Fetched: *{len(events)}* events\n"
+        msg += f"Legs: *{len(selections)}* Home Win\n{leg_lines}\n\n"
+        msg += f"*Booking code:* `{code}`\n"
+        if link:
+            msg += f"[Load on SportyBet]({link})"
+        send_telegram_message(msg)
+    else:
+        err_msg = r.get("error", "unknown")
+        print(f"[X] Booking code failed: {err_msg}")
+        msg = "*DIAGNOSE FAILED — booking code step*\n"
+        msg += f"Fetched: *{len(events)}* events\n"
+        msg += f"Legs: *{len(selections)}*\n{leg_lines}\n\n"
+        msg += f"Error: `{err_msg}`"
+        send_telegram_message(msg)
     print("=" * 60)
 
 
 # ==========================================
-# 12. MAIN LOOP
+# 12. BOT LOOP + ENTRY POINT
 # ==========================================
-if __name__ == "__main__":
-    print("Booting Global Football Bot v2 (curl SportyBet transport)...")
-    print(f"SportyBet region: {SPORTYBET_REGION} | Booking codes: "
-          f"{'ON' if ENABLE_SPORTYBET else 'OFF'}")
-
-    if os.environ.get("DIAGNOSE") == "1":
-        diagnose_sportybet()
-        raise SystemExit(0)
-
-    init_db()
-    load_league_map()
-
+def run_bot():
+    """One-time setup guarded by setup_done, then the main cycle in a loop."""
+    setup_done = False
     while True:
         try:
+            if not setup_done:
+                init_db()
+                load_league_map()
+                setup_done = True
             preload_team_stats()
             check_past_results()
             generate_tipster_ticket()
@@ -947,3 +1035,18 @@ if __name__ == "__main__":
                 pass
         print(f"Cycle complete. Sleeping {SLEEP_HOURS}h...")
         time.sleep(SLEEP_HOURS * 3600)
+
+
+if __name__ == "__main__":
+    print("Booting Global Football Bot v2 (curl SportyBet transport)...")
+    print(f"SportyBet region: {SPORTYBET_REGION} | Booking codes: "
+          f"{'ON' if ENABLE_SPORTYBET else 'OFF'}")
+
+    if os.environ.get("DIAGNOSE") == "1":
+        diagnose_sportybet()
+        print("[!] DIAGNOSE=1 — health check complete. Sleeping 1h before exit "
+              "to avoid a restart loop. Unset DIAGNOSE to run the bot normally.")
+        time.sleep(3600)
+        raise SystemExit(0)
+
+    run_bot()
