@@ -1,24 +1,24 @@
 """
-Global Football Bot v3.3 — SportyBet-native + Telegram control
+Global Football Bot v3.5 — SportyBet-native picking + SB-first result resolution
 Target: 256 MB container, Python 3.14
 
-v3.3 CHANGE (on top of v3.2):
-  [NEW]  Telegram control surface (daemon thread, getUpdates long-polling):
-           /start, /settings      — inline keyboard to pick size & timeline
-           /size 10 | 20          — set ticket size (also 5/15/25 via cmd)
-           /timeline tomorrow | 3 | 7 — set filter window
-           /run                   — trigger a cycle immediately
-           /status                — show current settings
-         Inline buttons update live config; changes are saved to
-         bot_config.json and survive restarts.
-  [NEW]  LiveConfig (thread-safe) replaces the old module-level TICKET_SIZE
-         / DAYS_AHEAD / NEXT_DAY_ONLY reads inside generate_tipster_ticket.
-  [NEW]  threading.Event wake signal — the main loop waits up to SLEEP_HOURS
-         or until /run is pressed, whichever comes first.
-  [KEEP] Everything from v3.2: SportyBet-native picking, curl transport for
-         GET + POST, NFKD normalization, normalized team stats, lenient O/U
-         matching, paginated fetch, team-name result matching,
-         DIAGNOSE=1 health check.
+v3.5 CHANGE (on top of v3.4):
+  [NEW]  Result checking tries SportyBet FIRST, per eventId, before falling
+         back to BSD. This means resolution no longer depends on the two
+         feeds agreeing on team names — we already stored the SportyBet
+         eventId with every leg.
+  [NEW]  _sb_get_event_state(event_id) probes several candidate SportyBet
+         endpoints (factsCenter/event, eventDetail, pcEvent, etc.) and caches
+         which one works per cycle. First working response wins.
+  [NEW]  _parse_sb_event_result(ev) handles multiple score-field naming
+         patterns (homeScore/home_score/scoreHome, nested "score" dict).
+  [NEW]  DIAGNOSE=2 env var — probes each candidate SB event endpoint against
+         the first event in pcUpcomingEvents and logs which ones respond with
+         bizCode=10000. Use this to pin down the working path.
+  [KEEP] Everything from v3.4: LiveConfig, Telegram inline controls,
+         tickets table with last_notified_state, PARLAY LOST on first leg,
+         PARLAY WON when all legs win, 7-day UNRESOLVED fallback, /check,
+         /run, /status.
 """
 import os
 import time
@@ -56,7 +56,6 @@ DB_NAME       = "football_data.db"
 CONFIG_FILE   = "bot_config.json"
 BSD_HEADERS   = {"Authorization": f"Token {BSD_API_KEY}"}
 
-# Defaults (overridden by bot_config.json once Telegram-control saves something)
 MIN_ODDS       = float(os.environ.get("MIN_ODDS", "1.18"))
 MAX_ODDS       = float(os.environ.get("MAX_ODDS", "2.50"))
 MIN_PROB       = float(os.environ.get("MIN_PROB", "0.55"))
@@ -73,6 +72,16 @@ TZ_OFFSET_HOURS = int(os.environ.get("TZ_OFFSET_HOURS", "1"))
 SB_SPORT_ID  = "sr:sport:1"
 SB_MARKET_ID = "1,18,10,29"
 
+# Candidate SportyBet endpoints for querying one event's current state.
+# The working one is discovered at runtime and cached per cycle.
+_SB_EVENT_ENDPOINT_CANDIDATES = [
+    ("GET",  "/factsCenter/event",              {"eventId": None}),
+    ("GET",  "/factsCenter/eventDetail",        {"eventId": None}),
+    ("GET",  "/factsCenter/pcEvent",            {"eventId": None}),
+    ("POST", "/factsCenter/event",              None),   # body {"eventId": ...}
+    ("GET",  "/factsCenter/eventSummary",       {"eventId": None}),
+]
+
 LEAGUE_MAP        = {}
 _TEAM_STATS       = {}
 _TEAM_STATS_NORM  = {}
@@ -81,8 +90,12 @@ _LEAGUE_AWAY      = 1.15
 
 SESSION = requests.Session()
 
+# Per-cycle caches
+_sb_event_endpoint_cache = {"path": None, "method": None, "param_style": None}
+_sb_event_cache = {}
+
 # ==========================================
-# 2. LIVE CONFIG (thread-safe) + WAKE SIGNAL
+# 2. LIVE CONFIG + WAKE SIGNAL
 # ==========================================
 class LiveConfig:
     def __init__(self):
@@ -114,9 +127,9 @@ class LiveConfig:
             self._days_ahead = max(1, int(d))
 
 
-CONFIG        = LiveConfig()
-_wake_event   = threading.Event()
-_run_lock     = threading.Lock()
+CONFIG         = LiveConfig()
+_wake_event    = threading.Event()
+_run_lock      = threading.Lock()
 _poller_thread = None
 
 
@@ -190,7 +203,6 @@ def format_date(date_val):
 
 
 def _target_window_ms(cfg):
-    """(start_ms, end_ms) window the day filter uses."""
     tz = timezone(timedelta(hours=TZ_OFFSET_HOURS))
     if cfg["next_day_only"]:
         now_local = datetime.now(tz)
@@ -287,7 +299,7 @@ def get_league_name(league_id):
 
 
 # ==========================================
-# 4. TELEGRAM CONTROL (polling + inline keyboard)
+# 4. TELEGRAM CONTROL
 # ==========================================
 def _tg_enabled():
     return (TELEGRAM_TOKEN != "YOUR_TELEGRAM_TOKEN"
@@ -339,10 +351,49 @@ def _main_keyboard():
         "inline_keyboard": [
             size_buttons,
             timeline_row,
-            [{"text": "▶ Run now", "callback_data": "run"}],
+            [{"text": "▶ Run now", "callback_data": "run"},
+             {"text": "🔁 Check tickets", "callback_data": "check"}],
             [{"text": "ℹ Status", "callback_data": "status"}],
         ]
     }
+
+
+def _ticket_summary():
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT ticket_id,
+                   SUM(CASE WHEN status='WON'     THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN status='LOST'    THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN status='PENDING' THEN 1 ELSE 0 END),
+                   COUNT(*)
+            FROM pending_bets
+            GROUP BY ticket_id
+            ORDER BY ticket_id DESC
+            LIMIT 3
+        """)
+        rows = cur.fetchall()
+        conn.close()
+    except Exception as e:
+        print(f"Ticket summary error: {e}")
+        return ""
+
+    if not rows:
+        return ""
+
+    out = "\n\n*Recent tickets*\n"
+    for t_id, won, lost, pending, total in rows:
+        if lost > 0:
+            icon = "❌"
+        elif pending == 0 and won == total:
+            icon = "🎉"
+        elif pending > 0:
+            icon = "⏳"
+        else:
+            icon = "?"
+        out += f"{icon} `{t_id}` — {won}W/{lost}L/{pending}P of {total}\n"
+    return out
 
 
 def _status_text():
@@ -356,6 +407,7 @@ def _status_text():
         f"Cycle interval: *{SLEEP_HOURS}h* (or /run)\n"
         f"Region: *{SPORTYBET_REGION.upper()}*\n"
         f"TZ offset: *UTC+{TZ_OFFSET_HOURS}*"
+        + _ticket_summary()
     )
 
 
@@ -386,6 +438,13 @@ def _handle_message(msg):
         else:
             _wake_event.set()
             _tg_send(chat_id, "Triggered. Running now.")
+    elif cmd == "check":
+        if _run_lock.locked():
+            _wake_event.set()
+            _tg_send(chat_id, "Cycle running — will check after it finishes.")
+        else:
+            _tg_send(chat_id, "Checking pending tickets...")
+            threading.Thread(target=_manual_check, daemon=True).start()
     elif cmd == "size":
         try:
             n = int(args)
@@ -418,10 +477,11 @@ def _handle_message(msg):
         _tg_send(chat_id, (
             "*Commands*\n"
             "/settings — inline controls\n"
-            "/size N — ticket size (10, 20, …)\n"
+            "/size N — ticket size\n"
             "/timeline tomorrow|N — window\n"
             "/run — run a cycle now\n"
-            "/status — current settings\n"
+            "/check — re-check pending tickets\n"
+            "/status — settings + recent tickets\n"
             "/reset — restore env defaults"
         ))
     elif cmd == "reset":
@@ -436,6 +496,15 @@ def _handle_message(msg):
         else:
             CONFIG.set_days_ahead(DAYS_AHEAD)
         _tg_send(chat_id, "Config reset to env defaults.", _main_keyboard())
+
+
+def _manual_check():
+    with _run_lock:
+        try:
+            check_past_results()
+        except Exception as e:
+            print(f"Manual check error: {e}")
+            send_telegram_message(f"Check error: `{e}`")
 
 
 def _handle_callback(cb):
@@ -479,6 +548,13 @@ def _handle_callback(cb):
         _wake_event.set()
         response_text = ("Cycle running — will re-run after."
                          if _run_lock.locked() else "Triggered.")
+    elif data == "check":
+        if _run_lock.locked():
+            _wake_event.set()
+            response_text = "Will check after current cycle."
+        else:
+            response_text = "Checking tickets..."
+            threading.Thread(target=_manual_check, daemon=True).start()
     elif data == "status":
         response_text = "Showing settings"
 
@@ -488,7 +564,6 @@ def _handle_callback(cb):
         "show_alert": False,
     })
 
-    # Refresh the message after state-changing interactions
     if message_id and chat_id and (
         data.startswith("size:") or data.startswith("days:") or data == "status"
     ):
@@ -567,6 +642,16 @@ def init_db():
     """)
     cur.execute("CREATE INDEX IF NOT EXISTS idx_pb_ticket ON pending_bets(ticket_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_pb_status ON pending_bets(status)")
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS tickets (
+            ticket_id TEXT PRIMARY KEY,
+            created_at TEXT,
+            total_legs INTEGER,
+            booking_code TEXT,
+            last_notified_state TEXT
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -959,7 +1044,7 @@ def map_market_to_sportybet(market_name):
 
 
 # ==========================================
-# 9. SPORTYBET BOOKING CODE — curl
+# 9. SPORTYBET BOOKING CODE
 # ==========================================
 def create_sportybet_booking_code(selections):
     if not selections:
@@ -1005,24 +1090,209 @@ def create_sportybet_booking_code(selections):
 
 
 # ==========================================
-# 10. RESULT CHECKER (team-name matching)
+# 10. SPORTYBET RESULT RESOLUTION
 # ==========================================
-def check_past_results():
-    print("Checking pending bets...")
-    conn = sqlite3.connect(DB_NAME)
-    cur = conn.cursor()
-    cur.execute("SELECT DISTINCT ticket_id FROM pending_bets WHERE status='PENDING' LIMIT 30")
-    ticket_ids = [r[0] for r in cur.fetchall()]
-    if not ticket_ids:
-        print("No pending tickets.")
-        conn.close()
+def _extract_sb_event(data):
+    """Pull a single event dict out of a SportyBet response, trying common shapes."""
+    if not isinstance(data, dict):
+        return None
+    d = data.get("data")
+    if not isinstance(d, dict):
+        return None
+
+    # Direct: {"data": {"eventId": ...}}
+    if d.get("eventId"):
+        return d
+
+    # Nested: {"data": {"event": {...}}}
+    for key in ("event", "eventInfo", "match"):
+        v = d.get(key)
+        if isinstance(v, dict) and v.get("eventId"):
+            return v
+
+    # Nested list: {"data": {"events": [{...}]}}
+    for key in ("events", "list", "items"):
+        v = d.get(key)
+        if isinstance(v, list) and v:
+            for item in v:
+                if isinstance(item, dict) and item.get("eventId"):
+                    return item
+    return None
+
+
+def _parse_sb_event_result(ev):
+    """
+    Try to extract (home_goals, away_goals, is_finished) from a SportyBet
+    event dict. Returns (None, None, False) if nothing usable.
+    """
+    if not isinstance(ev, dict):
+        return None, None, False
+
+    # Score fields (several possible naming patterns)
+    hg = ev.get("homeScore")
+    if hg is None: hg = ev.get("home_score")
+    if hg is None: hg = ev.get("scoreHome")
+    ag = ev.get("awayScore")
+    if ag is None: ag = ev.get("away_score")
+    if ag is None: ag = ev.get("scoreAway")
+
+    # Nested score dict: "score": {"home": 2, "away": 1}
+    if hg is None or ag is None:
+        score = ev.get("score")
+        if isinstance(score, dict):
+            if hg is None: hg = score.get("home") if score.get("home") is not None else score.get("homeScore")
+            if ag is None: ag = score.get("away") if score.get("away") is not None else score.get("awayScore")
+
+    # Finished indicator
+    status_num = ev.get("status")
+    match_status = str(ev.get("matchStatus") or "").lower()
+    is_finished = False
+    if isinstance(status_num, int) and status_num >= 2:
+        is_finished = True
+    if any(w in match_status for w in ("finish", "ended", "ft", "full-time", "full time")):
+        is_finished = True
+
+    try:
+        hg = int(hg) if hg is not None else None
+        ag = int(ag) if ag is not None else None
+    except (ValueError, TypeError):
+        return None, None, False
+
+    if hg is None or ag is None:
+        return None, None, False
+    return hg, ag, is_finished
+
+
+def _sb_get_event_state(event_id):
+    """
+    Fetch one SportyBet event's state. Tries candidate endpoints in order,
+    caches the first that works. Returns (hg, ag, is_finished) or (None,None,False).
+    """
+    if event_id in _sb_event_cache:
+        return _sb_event_cache[event_id]
+
+    # If we've already found a working endpoint this cycle, use it exclusively.
+    if _sb_event_endpoint_cache["path"]:
+        method = _sb_event_endpoint_cache["method"]
+        path   = _sb_event_endpoint_cache["path"]
+        style  = _sb_event_endpoint_cache["param_style"]
+        url = f"https://www.sportybet.com/api/{SPORTYBET_REGION}{path}"
+        if method == "GET":
+            status, body, _ = _curl_http("GET", url,
+                                         params={style: event_id},
+                                         headers=_sb_headers(), timeout=15)
+        else:
+            status, body, _ = _curl_http("POST", url,
+                                         json_body={style: event_id},
+                                         headers=_sb_headers(), timeout=15)
+        if status == 200 and body.strip():
+            try:
+                data = json.loads(body)
+                if data.get("bizCode") == 10000:
+                    ev = _extract_sb_event(data)
+                    result = _parse_sb_event_result(ev) if ev else (None, None, False)
+                    _sb_event_cache[event_id] = result
+                    return result
+            except json.JSONDecodeError:
+                pass
+        _sb_event_cache[event_id] = (None, None, False)
+        return (None, None, False)
+
+    # No cached endpoint — probe candidates.
+    for method, path, param_tpl in _SB_EVENT_ENDPOINT_CANDIDATES:
+        url = f"https://www.sportybet.com/api/{SPORTYBET_REGION}{path}"
+        if method == "GET":
+            status, body, err = _curl_http("GET", url,
+                                           params={"eventId": event_id},
+                                           headers=_sb_headers(), timeout=15)
+        else:
+            status, body, err = _curl_http("POST", url,
+                                           json_body={"eventId": event_id},
+                                           headers=_sb_headers(), timeout=15)
+        if status != 200 or not body.strip():
+            continue
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError:
+            continue
+        if data.get("bizCode") != 10000:
+            continue
+        ev = _extract_sb_event(data)
+        if not ev:
+            continue
+
+        print(f"  [i] SB event endpoint working: {method} {path}")
+        _sb_event_endpoint_cache["path"]        = path
+        _sb_event_endpoint_cache["method"]      = method
+        _sb_event_endpoint_cache["param_style"] = "eventId"
+
+        result = _parse_sb_event_result(ev)
+        _sb_event_cache[event_id] = result
+        return result
+
+    # None of the candidates worked.
+    print(f"  [!] No SportyBet event endpoint responded with event data — "
+          f"falling back to BSD for this cycle.")
+    _sb_event_cache[event_id] = (None, None, False)
+    return (None, None, False)
+
+
+def _leg_won(market, hg, ag):
+    tot = hg + ag
+    return (
+        (market == "Home Win" and hg > ag) or
+        (market == "Away Win" and ag > hg) or
+        (market == "Draw"     and hg == ag) or
+        (market == "1X (Home or Draw)" and hg >= ag) or
+        (market == "X2 (Draw or Away)" and ag >= hg) or
+        (market == "12 (Home or Away)" and hg != ag) or
+        (market == "Over 1.5"  and tot > 1.5) or
+        (market == "Under 1.5" and tot < 1.5) or
+        (market == "Over 2.5"  and tot > 2.5) or
+        (market == "Under 2.5" and tot < 2.5) or
+        (market == "Over 3.5"  and tot > 3.5) or
+        (market == "Under 3.5" and tot < 3.5) or
+        (market == "GG (Yes)" and hg > 0 and ag > 0) or
+        (market == "NG (No)"  and (hg == 0 or ag == 0))
+    )
+
+
+def _notify_ticket_result(ticket_id, state, legs, code):
+    won_count   = sum(1 for l in legs if l[4] == "WON")
+    lost_count  = sum(1 for l in legs if l[4] == "LOST")
+    pending_cnt = sum(1 for l in legs if l[4] == "PENDING")
+    total       = len(legs)
+
+    if state == "WON":
+        header = f"🎉 *PARLAY WON!*\nAll {total} legs correct"
+    elif state == "LOST":
+        header = (f"❌ *PARLAY LOST*\n"
+                  f"{won_count}/{total} correct, {lost_count} lost, {pending_cnt} pending")
+    elif state == "UNRESOLVED":
+        header = (f"⚠️ *PARLAY UNRESOLVED*\n"
+                  f"{won_count}/{total} correct, {pending_cnt} couldn't be matched after 7 days")
+    else:
         return
 
-    now = datetime.now(timezone.utc)
-    date_from = (now - timedelta(days=3)).strftime("%Y-%m-%d")
-    date_to   = now.strftime("%Y-%m-%d")
+    lines = [header, f"Ticket: `{ticket_id}`"]
+    if code:
+        lines.append(f"Code: `{code}`")
+    lines.append("---------------------")
 
-    finished_by_teams = {}
+    for bet_id, h_team, a_team, market, status in legs:
+        icon = "✅" if status == "WON" else "❌" if status == "LOST" else "⏳"
+        lines.append(f"{icon} {h_team} vs {a_team} ({market})")
+
+    send_telegram_message("\n".join(lines))
+    print(f"Notified {ticket_id}: {state}")
+
+
+def _fetch_bsd_finished_lookup(days=7):
+    """Keyed by normalized (home, away) team names."""
+    now = datetime.now(timezone.utc)
+    date_from = (now - timedelta(days=days)).strftime("%Y-%m-%d")
+    date_to   = now.strftime("%Y-%m-%d")
+    out = {}
     try:
         res = SESSION.get("https://sports.bzzoiro.com/api/v2/events/",
                           headers=BSD_HEADERS,
@@ -1033,82 +1303,155 @@ def check_past_results():
                 h = normalize_team(ev.get("home_team", ""))
                 a = normalize_team(ev.get("away_team", ""))
                 if h and a:
-                    finished_by_teams[(h, a)] = ev
+                    out[(h, a)] = ev
     except Exception as e:
-        print(f"Result fetch error: {e}")
+        print(f"BSD result fetch error: {e}")
+    return out
 
+
+def check_past_results():
+    print("Checking pending bets...")
+
+    # Reset per-cycle caches
+    global _sb_event_endpoint_cache, _sb_event_cache
+    _sb_event_cache = {}
+    # Endpoint cache persists across cycles — once we know the working path, keep it.
+
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+
+    cur.execute("SELECT DISTINCT ticket_id FROM pending_bets WHERE status='PENDING'")
+    ticket_ids = [r[0] for r in cur.fetchall()]
+    if not ticket_ids:
+        print("No pending tickets.")
+        conn.close()
+        return
+
+    # ---- 1. Collect unique event_ids that still need resolution ----
+    cur.execute("""
+        SELECT DISTINCT event_id FROM pending_bets
+        WHERE status='PENDING' AND event_id IS NOT NULL
+    """)
+    pending_event_ids = [r[0] for r in cur.fetchall() if r[0]]
+    print(f"Unique events to resolve: {len(pending_event_ids)}")
+
+    # ---- 2. Try SportyBet first, event by event ----
+    sb_resolved = {}   # event_id -> (hg, ag)
+    if pending_event_ids:
+        print("Resolving via SportyBet (eventId)...")
+        for eid in pending_event_ids:
+            hg, ag, finished = _sb_get_event_state(eid)
+            if finished and hg is not None and ag is not None:
+                sb_resolved[eid] = (hg, ag)
+        print(f"  SportyBet resolved: {len(sb_resolved)}/{len(pending_event_ids)}")
+
+    # ---- 3. Fetch BSD finished events as fallback ----
+    bsd_lookup = {}
+    if len(sb_resolved) < len(pending_event_ids):
+        print("Fetching BSD fallback (7 days)...")
+        bsd_lookup = _fetch_bsd_finished_lookup(days=7)
+        print(f"  BSD finished events: {len(bsd_lookup)}")
+
+    # ---- 4. Resolve legs ----
+    now = datetime.now(timezone.utc)
     for t_id in ticket_ids:
-        cur.execute("SELECT bet_id, event_id, home_team, away_team, market "
+        cur.execute("SELECT bet_id, event_id, home_team, away_team, market, status "
                     "FROM pending_bets WHERE ticket_id = ?", (t_id,))
         legs = cur.fetchall()
-        won_count, processed, results_text = 0, 0, ""
 
-        for bet_id, ev_id, h_team, a_team, market in legs:
-            h_n = normalize_team(h_team or "")
-            a_n = normalize_team(a_team or "")
-            ev = finished_by_teams.get((h_n, a_n))
-            if not ev:
-                key = f"{h_n} {a_n}"
-                m = get_close_matches(
-                    key,
-                    [f"{k[0]} {k[1]}" for k in finished_by_teams.keys()],
-                    n=1, cutoff=0.7,
-                )
-                if m:
-                    for k in finished_by_teams.keys():
-                        if f"{k[0]} {k[1]}" == m[0]:
-                            ev = finished_by_teams[k]
-                            break
-            if not ev:
+        for bet_id, ev_id, h_team, a_team, market, status in legs:
+            if status != "PENDING":
                 continue
 
-            hg, ag = ev.get("home_score"), ev.get("away_score")
+            hg = ag = None
+
+            # A) SportyBet (preferred — uses event_id, no name matching)
+            if ev_id and ev_id in sb_resolved:
+                hg, ag = sb_resolved[ev_id]
+
+            # B) BSD by team name
+            if hg is None:
+                h_n = normalize_team(h_team or "")
+                a_n = normalize_team(a_team or "")
+                ev = bsd_lookup.get((h_n, a_n))
+                if not ev:
+                    key = f"{h_n} {a_n}"
+                    m = get_close_matches(
+                        key,
+                        [f"{k[0]} {k[1]}" for k in bsd_lookup.keys()],
+                        n=1, cutoff=0.7,
+                    )
+                    if m:
+                        for k in bsd_lookup.keys():
+                            if f"{k[0]} {k[1]}" == m[0]:
+                                ev = bsd_lookup[k]
+                                break
+                if ev:
+                    hg_raw = ev.get("home_score")
+                    ag_raw = ev.get("away_score")
+                    try:
+                        hg = int(hg_raw) if hg_raw is not None else None
+                        ag = int(ag_raw) if ag_raw is not None else None
+                    except (ValueError, TypeError):
+                        hg = ag = None
+
             if hg is None or ag is None:
                 continue
-            try:
-                hg, ag = int(hg), int(ag)
-            except (ValueError, TypeError):
-                continue
 
-            tot = hg + ag
-            won = (
-                (market == "Home Win" and hg > ag) or
-                (market == "Away Win" and ag > hg) or
-                (market == "Draw"     and hg == ag) or
-                (market == "1X (Home or Draw)" and hg >= ag) or
-                (market == "X2 (Draw or Away)" and ag >= hg) or
-                (market == "12 (Home or Away)" and hg != ag) or
-                (market == "Over 1.5"  and tot > 1.5) or
-                (market == "Under 1.5" and tot < 1.5) or
-                (market == "Over 2.5"  and tot > 2.5) or
-                (market == "Under 2.5" and tot < 2.5) or
-                (market == "Over 3.5"  and tot > 3.5) or
-                (market == "Under 3.5" and tot < 3.5) or
-                (market == "GG (Yes)" and hg > 0 and ag > 0) or
-                (market == "NG (No)"  and (hg == 0 or ag == 0))
-            )
+            won = _leg_won(market, hg, ag)
             cur.execute("UPDATE pending_bets SET status = ? WHERE bet_id = ?",
                         ("WON" if won else "LOST", bet_id))
-            processed += 1
-            if won:
-                won_count += 1
-                results_text += f"WIN {h_team} {hg}-{ag} {a_team} ({market})\n"
-            else:
-                results_text += f"LOST {h_team} {hg}-{ag} {a_team} ({market})\n"
 
-        if processed > 0 and processed == len(legs):
-            header = "PARLAY WON!" if won_count == len(legs) else "PARLAY LOST"
-            msg = (f"*{header}*\nTicket: `{t_id}`\nLegs: *{won_count}/{len(legs)}*\n"
-                   f"---------------------\n{results_text}")
-            send_telegram_message(msg)
-            print(f"Sent results for {t_id}")
+        # ---- Re-evaluate ticket state ----
+        cur.execute("SELECT bet_id, home_team, away_team, market, status "
+                    "FROM pending_bets WHERE ticket_id = ?", (t_id,))
+        legs = cur.fetchall()
+        won_count     = sum(1 for l in legs if l[4] == "WON")
+        lost_count    = sum(1 for l in legs if l[4] == "LOST")
+        pending_count = sum(1 for l in legs if l[4] == "PENDING")
+        total         = len(legs)
+
+        cur.execute("SELECT created_at, total_legs, booking_code, last_notified_state "
+                    "FROM tickets WHERE ticket_id = ?", (t_id,))
+        row = cur.fetchone()
+        if row is None:
+            cur.execute(
+                "INSERT OR IGNORE INTO tickets "
+                "(ticket_id, created_at, total_legs, booking_code, last_notified_state) "
+                "VALUES (?, ?, ?, NULL, NULL)",
+                (t_id, now.isoformat(), total),
+            )
+            created_at, code_db, last_state = now.isoformat(), None, None
+        else:
+            created_at, _, code_db, last_state = row
+
+        if lost_count > 0:
+            current_state = "LOST"
+        elif pending_count == 0 and won_count == total:
+            current_state = "WON"
+        elif pending_count == 0:
+            current_state = "LOST"
+        else:
+            try:
+                created_dt = datetime.fromisoformat(created_at)
+                if created_dt.tzinfo is None:
+                    created_dt = created_dt.replace(tzinfo=timezone.utc)
+                age_days = (now - created_dt).total_seconds() / 86400
+            except Exception:
+                age_days = 0
+            current_state = "UNRESOLVED" if age_days > 7 else "PENDING"
+
+        if current_state in ("WON", "LOST", "UNRESOLVED") and current_state != last_state:
+            _notify_ticket_result(t_id, current_state, legs, code_db)
+            cur.execute("UPDATE tickets SET last_notified_state = ? WHERE ticket_id = ?",
+                        (current_state, t_id))
 
     conn.commit()
     conn.close()
 
 
 # ==========================================
-# 11. TICKET GENERATOR — uses live config
+# 11. TICKET GENERATOR
 # ==========================================
 def generate_tipster_ticket():
     cfg = CONFIG.snapshot()
@@ -1208,7 +1551,6 @@ def generate_tipster_ticket():
 
     top_picks, used_events, used_teams, used_markets = [], set(), set(), set()
 
-    # First 4: guarantee market diversity
     for pick in candidates:
         if len(top_picks) >= min(4, target_size):
             break
@@ -1223,7 +1565,6 @@ def generate_tipster_ticket():
         used_markets.add(pick["market"])
         used_teams.update((pick["home_team"], pick["away_team"]))
 
-    # Fill to target_size: one leg per event, no shared teams
     for pick in candidates:
         if len(top_picks) >= target_size:
             break
@@ -1260,6 +1601,7 @@ def generate_tipster_ticket():
     booking_url  = r.get("shareURL")
 
     ticket_id = f"TK-{int(time.time())}"
+    now_iso = datetime.now(timezone.utc).isoformat()
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     for pick in top_picks:
@@ -1268,6 +1610,12 @@ def generate_tipster_ticket():
             "VALUES (?, ?, ?, ?, ?)",
             (ticket_id, pick["event_id"], pick["home_team"], pick["away_team"], pick["market"]),
         )
+    cur.execute(
+        "INSERT OR REPLACE INTO tickets "
+        "(ticket_id, created_at, total_legs, booking_code, last_notified_state) "
+        "VALUES (?, ?, ?, ?, NULL)",
+        (ticket_id, now_iso, len(top_picks), booking_code),
+    )
     conn.commit()
     conn.close()
 
@@ -1295,15 +1643,15 @@ def generate_tipster_ticket():
 
 
 # ==========================================
-# 12. DIAGNOSTIC
+# 12. DIAGNOSTICS
 # ==========================================
 def diagnose_sportybet():
     print("=" * 60)
     print("SPORTYBET DIAGNOSTIC")
     print("=" * 60)
-    print(f"Region:     {SPORTYBET_REGION}")
-    print(f"Cookie set: {'YES' if SPORTYBET_COOKIE else 'NO'}")
-    print(f"Telegram:   {'configured' if _tg_enabled() else 'NOT configured'}")
+    print(f"Region:      {SPORTYBET_REGION}")
+    print(f"Cookie set:  {'YES' if SPORTYBET_COOKIE else 'NO'}")
+    print(f"Telegram:    {'configured' if _tg_enabled() else 'NOT configured'}")
     print(f"Live config: {CONFIG.snapshot()}")
     print()
 
@@ -1315,19 +1663,17 @@ def diagnose_sportybet():
           + (f" err={err}" if err else ""))
 
     if status != 200 or not body.strip():
-        send_telegram_message(
-            f"*DIAGNOSE FAILED*\nHTTP {status}\n`{body[:200]}`")
+        send_telegram_message(f"*DIAGNOSE FAILED*\nHTTP {status}")
         return
 
     try:
         data = json.loads(body)
     except json.JSONDecodeError:
-        send_telegram_message("*DIAGNOSE FAILED*\nnon-JSON response")
+        send_telegram_message("*DIAGNOSE FAILED*\nnon-JSON")
         return
 
     if data.get("bizCode") != 10000:
-        send_telegram_message(
-            f"*DIAGNOSE FAILED*\nbizCode={data.get('bizCode')}")
+        send_telegram_message(f"*DIAGNOSE FAILED*\nbizCode={data.get('bizCode')}")
         return
 
     data_block = data.get("data") or {}
@@ -1382,11 +1728,92 @@ def diagnose_sportybet():
     print("=" * 60)
 
 
+def diagnose_event_endpoint():
+    """DIAGNOSE=2: probe each candidate event-status endpoint."""
+    print("=" * 60)
+    print("SPORTYBET EVENT-ENDPOINT PROBE")
+    print("=" * 60)
+    print(f"Region: {SPORTYBET_REGION}")
+    print()
+
+    # Get one event id from the upcoming feed
+    url = f"https://www.sportybet.com/api/{SPORTYBET_REGION}/factsCenter/pcUpcomingEvents"
+    params = _sb_upcoming_base(page=1)
+    status, body, err = _curl_http("GET", url, params=params,
+                                   headers=_sb_headers(), timeout=20)
+    if status != 200 or not body.strip():
+        print(f"Cannot fetch feed: HTTP {status}")
+        return
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        print("Feed non-JSON")
+        return
+    events = (data.get("data") or {}).get("events") or []
+    if not events:
+        for t in (data.get("data") or {}).get("tournaments") or []:
+            events.extend(t.get("events") or [])
+    if not events:
+        print("No events in feed")
+        return
+
+    test_event_id = events[0].get("eventId") or events[0].get("id")
+    print(f"Test eventId: {test_event_id}")
+    print()
+
+    working = []
+    for method, path, _ in _SB_EVENT_ENDPOINT_CANDIDATES:
+        full = f"https://www.sportybet.com/api/{SPORTYBET_REGION}{path}"
+        if method == "GET":
+            s, b, e = _curl_http("GET", full,
+                                 params={"eventId": test_event_id},
+                                 headers=_sb_headers(), timeout=15)
+        else:
+            s, b, e = _curl_http("POST", full,
+                                 json_body={"eventId": test_event_id},
+                                 headers=_sb_headers(), timeout=15)
+        ok = False
+        detail = ""
+        if s == 200 and b.strip():
+            try:
+                d = json.loads(b)
+                if d.get("bizCode") == 10000:
+                    ev = _extract_sb_event(d)
+                    if ev:
+                        ok = True
+                        detail = f"eventId={ev.get('eventId')}, keys={list(ev.keys())[:6]}"
+                    else:
+                        detail = f"bizCode OK but no event extracted (keys: {list((d.get('data') or {}).keys())[:6]})"
+                else:
+                    detail = f"bizCode={d.get('bizCode')} msg={d.get('message')}"
+            except json.JSONDecodeError:
+                detail = "non-JSON response"
+        else:
+            detail = f"HTTP {s}" + (f" ({e})" if e else "") + f" body[:80]={b[:80]!r}"
+
+        print(f"{'[✓]' if ok else '[ ]'} {method} {path}")
+        print(f"    {detail}")
+        if ok:
+            working.append((method, path))
+
+    print()
+    if working:
+        m, p = working[0]
+        print(f"First working endpoint: {m} {p}")
+        print("The bot will use this automatically.")
+    else:
+        print("None of the candidates returned a usable event.")
+        print("The bot will fall back to BSD for result resolution.")
+    print("=" * 60)
+
+
 # ==========================================
 # 13. BOT LOOP + ENTRY
 # ==========================================
 def run_bot():
     global _poller_thread
+
+    init_db()
 
     if _tg_enabled():
         _poller_thread = threading.Thread(target=_telegram_poller, daemon=True)
@@ -1404,7 +1831,6 @@ def run_bot():
         with _run_lock:
             try:
                 if not setup_done:
-                    init_db()
                     load_league_map()
                     setup_done = True
                 preload_team_stats()
@@ -1421,17 +1847,21 @@ def run_bot():
 
 
 if __name__ == "__main__":
-    print("Booting Global Football Bot v3.3 (SportyBet-native + Telegram control)...")
+    print("Booting Global Football Bot v3.5 (SB-first ticket resolution)...")
     print(f"SportyBet region: {SPORTYBET_REGION} | Booking codes: "
           f"{'ON' if ENABLE_SPORTYBET else 'OFF'} | "
           f"Telegram control: {'ON' if _tg_enabled() else 'OFF'}")
 
     _load_config()
 
-    if os.environ.get("DIAGNOSE") == "1":
+    mode = os.environ.get("DIAGNOSE")
+    if mode == "1":
         diagnose_sportybet()
-        print("[!] DIAGNOSE=1 — health check complete. Sleeping 1h before exit.")
+        print("[!] DIAGNOSE=1 — health check complete. Sleeping 1h.")
         time.sleep(3600)
+        raise SystemExit(0)
+    if mode == "2":
+        diagnose_event_endpoint()
         raise SystemExit(0)
 
     run_bot()
